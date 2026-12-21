@@ -63,6 +63,12 @@ Flarum 2.1 兼容版本：
 | `FLARUM_MEILISEARCH_URL` | compose 中为 `http://meilisearch:7700` | Meilisearch 地址，设置后自动配置 cnsearch 并重建索引 |
 | `FLARUM_MEILISEARCH_KEY` | compose 中为 `flarum-meilisearch-change-me-2026` | Meilisearch 主密钥/API Key |
 | `FLARUM_MEILISEARCH_INDEX` | `flarum_discussions` | cnsearch 使用的索引名 |
+| `REDIS_HOST`（或 `FLARUM_REDIS_HOST`） | 留空时不启用 Redis | Redis 主机；设置后自动启用 `fof/redis` 的 Redis 缓存/会话/队列/设置缓存并启动队列 worker |
+| `REDIS_PORT`（或 `FLARUM_REDIS_PORT`） | `6379` | Redis 端口 |
+| `REDIS_PASSWORD`（或 `FLARUM_REDIS_PASSWORD`） | 空 | Redis 密码；也兼容 `REDIS_DB_HOST` / `REDIS_DB_PORT` / `REDIS_DB_PWD` 别名 |
+| `FLARUM_REDIS_CACHE_DB` / `QUEUE_DB` / `SESSION_DB` / `SETTINGS_DB` | `1` / `2` / `3` / `4` | 可选：各服务使用的 Redis 数据库编号 |
+
+当前根目录与群晖 compose 已预置 PostgreSQL 与 Redis 配置：PostgreSQL 地址 `192.168.10.38:4321`，只需填写 `FLARUM_DB_NAME`、`FLARUM_DB_USER`、`FLARUM_DB_PASSWORD` 三个字段（可选 `FLARUM_DB_PREFIX`，复用已有库时建议设置如 `flarum_` 避免表名冲突）；Redis 已填写 `REDIS_HOST: 192.168.10.38`、`REDIS_PORT: "6543"`、`REDIS_PASSWORD`。设置 Redis 后容器会自动启动 `php flarum queue:work` 处理队列任务（如 cnsearch 搜索索引同步）。
 
 使用 MySQL/MariaDB 时，直接在 `docker-compose.yml` 中填写 `FLARUM_DB_HOST`、`FLARUM_DB_USER`、`FLARUM_DB_PASSWORD`、`FLARUM_DB_NAME` 即可（Host 非空时自动使用 MySQL 驱动）；容器启动时会等待数据库就绪后再安装或迁移。宿主端口映射在 compose 的 `ports` 中直接修改。
 

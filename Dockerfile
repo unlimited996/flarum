@@ -50,6 +50,7 @@ RUN COMPOSER_ALLOW_SUPERUSER=1 composer require \
         "fof/recaptcha:^2.1" \
         "tapao/auto-ai-moderation:^2.1" \
         "gitzaai/cnsearch:^0.2" \
+        "fof/redis:^2.1" \
         --no-interaction \
         --no-progress \
         --prefer-dist \
@@ -72,6 +73,7 @@ COPY --from=vendor --chown=www-data:www-data /var/www/html/composer.lock ./compo
 COPY docker/php.ini /usr/local/etc/php/conf.d/zz-flarum.ini
 COPY docker/apache-vhost.conf /etc/apache2/sites-available/000-default.conf
 COPY docker/entrypoint.sh /usr/local/bin/flarum-entrypoint
+COPY docker/extend.php /var/www/html/extend.php
 
 RUN chmod +x /usr/local/bin/flarum-entrypoint \
     && printf 'ServerName localhost\n' > /etc/apache2/conf-enabled/servername.conf \

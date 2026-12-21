@@ -84,6 +84,35 @@ MEILI_URL="${FLARUM_MEILISEARCH_URL:-}"
 MEILI_KEY="${FLARUM_MEILISEARCH_KEY:-}"
 MEILI_INDEX="${FLARUM_MEILISEARCH_INDEX:-flarum_discussions}"
 MEILI_STAMP="$APP_DIR/storage/.flarum-meili-config"
+REDIS_HOST="${FLARUM_REDIS_HOST:-${REDIS_HOST:-${REDIS_DB_HOST:-}}}"
+REDIS_PORT="${FLARUM_REDIS_PORT:-${REDIS_PORT:-${REDIS_DB_PORT:-6379}}}"
+
+wait_for_redis() {
+    [ -n "$REDIS_HOST" ] || return 0
+    log "等待 Redis ${REDIS_HOST}:${REDIS_PORT} 就绪..."
+    local i
+    for i in $(seq 1 30); do
+        if timeout 2 bash -c "exec 3<>/dev/tcp/${REDIS_HOST}/${REDIS_PORT}" >/dev/null 2>&1; then
+            log "Redis 连接就绪：缓存/会话/队列/设置缓存将使用 Redis"
+            return 0
+        fi
+        sleep 2
+    done
+    log "警告: Redis ${REDIS_HOST}:${REDIS_PORT} 无法连接；缓存/会话/队列可能失败，请检查后重启容器"
+    return 0
+}
+
+start_queue_worker() {
+    [ -n "$REDIS_HOST" ] || return 0
+    log "启动 Redis 队列 worker..."
+    (
+        while true; do
+            run_php php flarum queue:work --sleep=1 --tries=3 --timeout=90
+            log "队列 worker 已退出，2 秒后重启..."
+            sleep 2
+        done
+    ) &
+}
 
 configure_meilisearch() {
     [ -n "$MEILI_URL" ] || return 0
@@ -152,6 +181,8 @@ FIRST_INSTALL=0
 if [ ! -f "$APP_DIR/config.php" ]; then
     FIRST_INSTALL=1
 fi
+
+wait_for_redis
 
 if [ "$FIRST_INSTALL" = "1" ]; then
     log "首次启动：自动安装 Flarum（默认语言：${FLARUM_DEFAULT_LOCALE:-zh-Hans}）..."
@@ -310,6 +341,8 @@ else
         configure_meilisearch
     fi
 fi
+
+start_queue_worker
 
 log "启动 Apache..."
 exec apache2-foreground

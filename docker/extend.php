@@ -1,0 +1,58 @@
+<?php
+
+/*
+ * Redis cache / session / queue / settings cache integration for Flarum (fof/redis).
+ *
+ * Enabled automatically when a Redis host is configured via environment variables:
+ *   REDIS_HOST (or FLARUM_REDIS_HOST / REDIS_DB_HOST)
+ *   REDIS_PORT (or FLARUM_REDIS_PORT / REDIS_DB_PORT)       default 6379
+ *   REDIS_PASSWORD (or FLARUM_REDIS_PASSWORD / REDIS_DB_PWD) default empty
+ *   FLARUM_REDIS_DATABASE                                   default 0
+ *   FLARUM_REDIS_CACHE_DB / FLARUM_REDIS_QUEUE_DB /
+ *   FLARUM_REDIS_SESSION_DB / FLARUM_REDIS_SETTINGS_DB      default 1 / 2 / 3 / 4
+ *
+ * When no Redis host is configured, Flarum falls back to its built-in
+ * file/database/sync behavior.
+ */
+
+use FoF\Redis\Extend\Redis;
+
+$flarumRedisEnv = static function (string $names, ?string $default = null): ?string {
+    foreach (explode(',', $names) as $name) {
+        $value = getenv(trim($name));
+        if ($value !== false && $value !== '') {
+            return $value;
+        }
+    }
+
+    return $default;
+};
+
+$redisHost = $flarumRedisEnv('FLARUM_REDIS_HOST,REDIS_HOST,REDIS_DB_HOST');
+
+if ($redisHost !== null) {
+    $redisConfig = [
+        'host' => $redisHost,
+        'port' => (int) $flarumRedisEnv('FLARUM_REDIS_PORT,REDIS_PORT,REDIS_DB_PORT', '6379'),
+        'password' => $flarumRedisEnv('FLARUM_REDIS_PASSWORD,REDIS_PASSWORD,REDIS_DB_PWD'),
+        'database' => (int) $flarumRedisEnv('FLARUM_REDIS_DATABASE,REDIS_DATABASE', '0'),
+        'timeout' => (float) $flarumRedisEnv('FLARUM_REDIS_TIMEOUT', '2.0'),
+    ];
+
+    $redisPrefix = $flarumRedisEnv('FLARUM_REDIS_PREFIX', '');
+    if ($redisPrefix !== null && $redisPrefix !== '') {
+        $redisConfig['prefix'] = $redisPrefix;
+    }
+
+    $redis = new Redis($redisConfig);
+
+    $redis
+        ->useDatabaseWith('cache', (int) $flarumRedisEnv('FLARUM_REDIS_CACHE_DB', '1'))
+        ->useDatabaseWith('queue', (int) $flarumRedisEnv('FLARUM_REDIS_QUEUE_DB', '2'))
+        ->useDatabaseWith('session', (int) $flarumRedisEnv('FLARUM_REDIS_SESSION_DB', '3'))
+        ->useDatabaseWith('settings', (int) $flarumRedisEnv('FLARUM_REDIS_SETTINGS_DB', '4'));
+
+    return [$redis];
+}
+
+return [];
