@@ -18,6 +18,8 @@
       "require_media_complete": true,
       "include_source_link": true,
       "include_author": true,
+      "include_tags": true,
+      "strip_inline_tags": true,
       "allowed_statuses": ["active"]
     },
     "haijiao": {
@@ -28,6 +30,8 @@
       "require_media_complete": true,
       "include_source_link": true,
       "include_author": true,
+      "include_tags": true,
+      "strip_inline_tags": true,
       "allowed_statuses": ["active"]
     },
     "t66y": {
@@ -38,6 +42,8 @@
       "require_media_complete": true,
       "include_source_link": true,
       "include_author": true,
+      "include_tags": true,
+      "strip_inline_tags": true,
       "allowed_statuses": ["active"]
     }
   }

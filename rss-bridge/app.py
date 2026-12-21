@@ -47,6 +47,8 @@ DEFAULTS: dict[str, Any] = {
 
 DETAIL_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
 DETAIL_CACHE_LOCK = threading.Lock()
+VIDEO_CACHE: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+VIDEO_CACHE_LOCK = threading.Lock()
 
 
 def log(msg: str) -> None:
@@ -128,7 +130,36 @@ def fetch_story_detail(library_base: str, story_id: int, timeout: float, cache_t
     return detail
 
 
-def story_readiness(detail: dict[str, Any], pconf: dict[str, Any]) -> tuple[bool, str]:
+def fetch_story_videos(library_base: str, story_id: int, timeout: float, cache_ttl: int) -> list[dict[str, Any]]:
+    now = time.time()
+    with VIDEO_CACHE_LOCK:
+        cached = VIDEO_CACHE.get(story_id)
+        if cached and (now - cached[0]) < cache_ttl:
+            return cached[1]
+    q = urllib.parse.urlencode({"story_id": story_id, "page": 1, "page_size": 100})
+    url = f"{library_base.rstrip('/')}/library/api/videos?{q}"
+    try:
+        payload = http_json(url, timeout)
+        items = [v for v in (payload.get("items") or []) if isinstance(v, dict)]
+    except Exception:
+        with VIDEO_CACHE_LOCK:
+            stale = VIDEO_CACHE.get(story_id)
+        if stale:
+            return stale[1]
+        raise
+    with VIDEO_CACHE_LOCK:
+        VIDEO_CACHE[story_id] = (now, items)
+    return items
+
+
+def story_has_video(detail: dict[str, Any]) -> bool:
+    chapters = detail.get("chapters") or []
+    if any(c.get("has_video_source") for c in chapters):
+        return True
+    return any((m.get("type") or "").lower() == "video" for m in (detail.get("media") or []))
+
+
+def story_readiness(detail: dict[str, Any], videos: list[dict[str, Any]], pconf: dict[str, Any]) -> tuple[bool, str]:
     statuses = pconf.get("allowed_statuses", ["active"])
     status = detail.get("status")
     if statuses and status is not None and status not in statuses:
@@ -147,13 +178,20 @@ def story_readiness(detail: dict[str, Any], pconf: dict[str, Any]) -> tuple[bool
         if int(detail.get("backup_total") or 0) > 0 and not detail.get("backup_complete"):
             return False, "backup-incomplete"
         for m in media:
+            if (m.get("type") or "").lower() == "video":
+                continue
             if not m.get("backup_url"):
                 return False, f"media-backup-missing:{m.get('type') or 'unknown'}"
+
+    if story_has_video(detail):
+        uploaded = [v for v in videos if v.get("status") == "uploaded" and v.get("object_url")]
+        if not uploaded:
+            return False, "video-not-uploaded"
 
     return True, ""
 
 
-def build_story_html(detail: dict[str, Any], pconf: dict[str, Any], media_base: str) -> tuple[str, str]:
+def build_story_html(detail: dict[str, Any], videos: list[dict[str, Any]], pconf: dict[str, Any], media_base: str, platform: str) -> tuple[str, str]:
     chapters = sorted(detail.get("chapters") or [], key=lambda c: (int(c.get("seq_no") or 0), int(c.get("id") or 0)))
     multi = len(chapters) > 1
     parts: list[str] = []
@@ -161,28 +199,66 @@ def build_story_html(detail: dict[str, Any], pconf: dict[str, Any], media_base: 
     if pconf.get("include_author", True) and detail.get("author"):
         parts.append(f"<p>原作者：{html.escape(clean_text(detail.get('author')), quote=False)}</p>")
 
+    strip_inline_tags = bool(pconf.get("strip_inline_tags", True))
     for ch in chapters:
         content = clean_text(ch.get("content"))
+        if strip_inline_tags and content:
+            content = re.sub(r"#[^#\n]{1,120}?\[话题\]#", " ", content)
+            content = re.sub(r"[ \t]{2,}", " ", content).strip()
         if not content:
             continue
         if multi and ch.get("title"):
             parts.append(f"<h3>{html.escape(clean_text(ch.get('title')), quote=False)}</h3>")
         parts.append(text_to_html(content))
 
+    uploaded_videos = [v for v in videos if v.get("status") == "uploaded" and v.get("object_url")]
+    has_video_media = any((m.get("type") or "").lower() == "video" for m in (detail.get("media") or []))
+
     media = sorted(detail.get("media") or [], key=lambda m: (int(m.get("sort_order") or 0), int(m.get("id") or 0)))
     for m in media:
+        mtype = (m.get("type") or "").lower()
+        if mtype == "video" and uploaded_videos:
+            continue
         url = stable_media_url(m.get("backup_url"), media_base)
         if not url:
             continue
-        mtype = (m.get("type") or "").lower()
         safe_url = html.escape(url, quote=True)
         if mtype in ("image", "photo"):
             parts.append(f'<p><img src="{safe_url}" alt="图片"></p>')
         elif mtype == "video":
-            parts.append(f'<p><a href="{safe_url}">视频</a></p>')
-            parts.append(f"<p>{html.escape(url, quote=False)}</p>")
+            parts.append(f"<p>[video]{html.escape(url, quote=False)}[/video]</p>")
         else:
             parts.append(f'<p><a href="{safe_url}">附件</a></p>')
+
+    if uploaded_videos:
+        if not any((m.get("type") or "").lower() in ("image", "photo") for m in media):
+            cover = stable_media_url(uploaded_videos[0].get("cover_url"), media_base)
+            if cover:
+                parts.append(f'<p><img src="{html.escape(cover, quote=True)}" alt="视频封面"></p>')
+        for v in uploaded_videos:
+            vurl = stable_media_url(v.get("object_url"), media_base)
+            if not vurl:
+                continue
+            parts.append(f"<p>[video]{html.escape(vurl, quote=False)}[/video]</p>")
+    elif has_video_media:
+        for m in media:
+            if (m.get("type") or "").lower() == "video":
+                url = stable_media_url(m.get("backup_url"), media_base)
+                if url:
+                    parts.append(f"<p>[video]{html.escape(url, quote=False)}[/video]</p>")
+
+    tags = detail.get("tags") or []
+    if pconf.get("include_tags", True) and tags:
+        tag_items = []
+        for t in tags:
+            s = clean_text(t).lstrip("#").strip()
+            if s:
+                if platform == "xhs" and pconf.get("xhs_tag_style", True):
+                    tag_items.append(f"#{s}[话题]#")
+                else:
+                    tag_items.append("#" + s)
+        if tag_items:
+            parts.append(f"<p>{html.escape(' '.join(tag_items), quote=False)}</p>")
 
     source_url = ""
     for ch in chapters:
@@ -267,6 +343,23 @@ def build_feed(platform: str, pconf: dict[str, Any], conf: dict[str, Any]) -> tu
                 fetch_errors += 1
                 log(f"{platform}: detail {sid_int} failed: {exc}")
 
+    video_map: dict[int, list[dict[str, Any]]] = {}
+    video_fetch_errors = 0
+    video_story_ids = [sid for sid, detail in detail_map.items() if story_has_video(detail)]
+    if video_story_ids:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            vfutures = {
+                pool.submit(fetch_story_videos, library_base, sid_int, timeout, cache_ttl): sid_int
+                for sid_int in video_story_ids
+            }
+            for vfut in as_completed(vfutures):
+                sid_int = vfutures[vfut]
+                try:
+                    video_map[sid_int] = vfut.result()
+                except Exception as exc:
+                    video_fetch_errors += 1
+                    log(f"{platform}: videos for story {sid_int} failed: {exc}")
+
     ready_count = 0
     skipped = 0
     item_xml: list[str] = []
@@ -279,11 +372,12 @@ def build_feed(platform: str, pconf: dict[str, Any], conf: dict[str, Any]) -> tu
         if detail is None:
             skipped += 1
             continue
-        ok, reason = story_readiness(detail, pconf)
+        videos = video_map.get(sid_int, [])
+        ok, reason = story_readiness(detail, videos, pconf)
         if not ok:
             skipped += 1
             continue
-        body_html, source_url = build_story_html(detail, pconf, media_base)
+        body_html, source_url = build_story_html(detail, videos, pconf, media_base, platform)
         if not clean_text(re.sub(r"<[^>]+>", "", body_html)):
             skipped += 1
             continue
@@ -324,6 +418,7 @@ def build_feed(platform: str, pconf: dict[str, Any], conf: dict[str, Any]) -> tu
         "ready": ready_count,
         "skipped": skipped,
         "fetch_errors": fetch_errors,
+        "video_fetch_errors": video_fetch_errors,
         "total": total,
     }
     return "".join(channel), stats

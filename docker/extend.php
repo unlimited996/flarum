@@ -15,7 +15,16 @@
  * file/database/sync behavior.
  */
 
+use Flarum\Extend;
 use FoF\Redis\Extend\Redis;
+use s9e\TextFormatter\Configurator;
+
+$flarumExtenders = [
+    (new Extend\Formatter())
+        ->configure(function (Configurator $configurator) {
+            $configurator->BBCodes->addCustom('[video]{URL}[/video]', '<video controls="" preload="metadata" src="{URL}"/>');
+        }),
+];
 
 $flarumRedisEnv = static function (string $names, ?string $default = null): ?string {
     foreach (explode(',', $names) as $name) {
@@ -52,7 +61,7 @@ if ($redisHost !== null) {
         ->useDatabaseWith('session', (int) $flarumRedisEnv('FLARUM_REDIS_SESSION_DB', '3'))
         ->useDatabaseWith('settings', (int) $flarumRedisEnv('FLARUM_REDIS_SETTINGS_DB', '4'));
 
-    return [$redis];
+    return array_merge($flarumExtenders, [$redis]);
 }
 
-return [];
+return $flarumExtenders;
