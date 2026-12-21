@@ -1,0 +1,44 @@
+{
+  "library_base_url": "http://library:8081",
+  "media_route_base_url": "http://www.joyeuse.cn:18081",
+  "forum_url": "http://192.168.10.38:1080",
+  "listen_host": "0.0.0.0",
+  "listen_port": 8080,
+  "refresh_seconds": 300,
+  "retry_seconds": 30,
+  "detail_cache_seconds": 86400,
+  "http_timeout_seconds": 20,
+  "max_workers": 4,
+  "platforms": {
+    "xhs": {
+      "enabled": true,
+      "feed_title": "理想乡 · 小红书",
+      "feed_description": "MediaCrawler 小红书帖子",
+      "max_items": 500,
+      "require_media_complete": true,
+      "include_source_link": true,
+      "include_author": true,
+      "allowed_statuses": ["active"]
+    },
+    "haijiao": {
+      "enabled": true,
+      "feed_title": "理想乡 · 海角",
+      "feed_description": "MediaCrawler 海角帖子",
+      "max_items": 500,
+      "require_media_complete": true,
+      "include_source_link": true,
+      "include_author": true,
+      "allowed_statuses": ["active"]
+    },
+    "t66y": {
+      "enabled": true,
+      "feed_title": "理想乡 · 草榴",
+      "feed_description": "MediaCrawler 草榴帖子",
+      "max_items": 500,
+      "require_media_complete": true,
+      "include_source_link": true,
+      "include_author": true,
+      "allowed_statuses": ["active"]
+    }
+  }
+}
