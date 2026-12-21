@@ -75,7 +75,7 @@ COPY docker/apache-vhost.conf /etc/apache2/sites-available/000-default.conf
 COPY docker/entrypoint.sh /usr/local/bin/flarum-entrypoint
 COPY docker/extend.php /var/www/html/extend.php
 COPY docker/XhsFlarum.php /var/www/html/XhsFlarum.php
-COPY docker/xhs-post.less /var/www/html/xhs-post.less
+COPY docker/platform-cards.less /var/www/html/platform-cards.less
 
 RUN chmod +x /usr/local/bin/flarum-entrypoint \
     && printf 'ServerName localhost\n' > /etc/apache2/conf-enabled/servername.conf \

@@ -646,6 +646,11 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
     require_video_backup = bool(xcfg.get("require_video_backup", True))
     video_map = {str(v.get("source_url") or ""): v for v in (detail.get("videos") or []) if isinstance(v, dict)}
 
+    prefix = "haijiao" if platform == "haijiao" else "t66y"
+
+    def bb(name: str, inner: str) -> str:
+        return f"[{prefix}_{name}]{inner}[/{prefix}_{name}]"
+
     body_parts: list[str] = []
     image_count = 0
     video_count = 0
@@ -656,7 +661,7 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
         if btype == "text":
             text = clean_text(b.get("text"))
             if text:
-                body_parts.append(f"[xhs_body]{bbcode_text(text)}[/xhs_body]")
+                body_parts.append(bb("body", bbcode_text(text)))
         elif btype == "images":
             urls = [str(u).strip() for u in (b.get("urls") or []) if str(u or "").strip()]
             rendered: list[str] = []
@@ -668,7 +673,7 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
                     rendered.append(url)
             if rendered:
                 image_count += len(rendered)
-                body_parts.append("[xhs_gallery]" + "".join(f"[xhs_img]{u}[/xhs_img]" for u in rendered) + "[/xhs_gallery]")
+                body_parts.append(bb("gallery", "".join(bb("img", u) for u in rendered)))
         elif btype == "video":
             src_url = str(b.get("url") or "").strip()
             if not src_url or src_url in seen_videos:
@@ -685,14 +690,14 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
                 vurl = bridge.stable_media_url(src_url, media_base)
             else:
                 return "", "", "video-not-uploaded"
-            body_parts.append(f"[xhs_video]{vurl}[/xhs_video]")
+            body_parts.append(bb("video", vurl))
             video_count += 1
         elif btype == "external":
             ext_url = str(b.get("url") or "").strip()
             if not ext_url or ext_url in seen_external:
                 continue
             seen_external.add(ext_url)
-            body_parts.append(f"[xhs_external]{ext_url}[/xhs_external]")
+            body_parts.append(bb("external", ext_url))
 
     if not body_parts:
         return "", "", "empty-content"
@@ -707,23 +712,22 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
     meta_line = " · ".join(x for x in (time_str, node) if x)
     source_url = str(detail.get("source_url") or "").strip()
 
-    wrapper_open = "[xhs_haijiao]" if platform == "haijiao" else "[xhs_t66y]"
-    wrapper_close = "[/xhs_haijiao]" if platform == "haijiao" else "[/xhs_t66y]"
-    lines: list[str] = [wrapper_open, "[xhs_head]"]
+    lines: list[str] = [f"[{prefix}]"]
+    head_parts: list[str] = []
     if avatar_url and not re.search(r"[\[\]\s]", avatar_url):
-        lines.append(f"[xhs_avatar]{avatar_url}[/xhs_avatar]")
+        head_parts.append(bb("avatar", avatar_url))
     else:
-        lines.append(f"[xhs_initial]{bbcode_text(initial)}[/xhs_initial]")
-    lines.append(f"[xhs_author]{bbcode_text(author)}[/xhs_author]")
+        head_parts.append(bb("initial", bbcode_text(initial)))
+    head_parts.append(bb("author", bbcode_text(author)))
     if meta_line:
-        lines.append(f"[xhs_time]{bbcode_text(meta_line)}[/xhs_time]")
+        head_parts.append(bb("time", bbcode_text(meta_line)))
     if source_url:
-        lines.append(f"[xhs_source]{source_url}[/xhs_source]")
-    lines.append("[/xhs_head]")
+        head_parts.append(bb("source", source_url))
+    lines.append(bb("head", "".join(head_parts)))
 
     title = bbcode_text(clean_text(detail.get("title")))[:80]
     if title:
-        lines.append(f"[xhs_title]{title}[/xhs_title]")
+        lines.append(bb("title", title))
     lines.extend(body_parts)
 
     tags: list[str] = []
@@ -732,21 +736,21 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
         if s and s not in tags:
             tags.append(s)
     if tags:
-        lines.append("[xhs_tags]" + "".join(f"[xhs_tag]{bbcode_text(t)}[/xhs_tag]" for t in tags[:30]) + "[/xhs_tags]")
+        lines.append(bb("tags", "".join(bb("tag", bbcode_text(t)) for t in tags[:30])))
 
     reply_n = int(detail.get("reply_count") or 0)
     like_n = int(detail.get("like_count") or 0)
     img_n = len([u for u in (detail.get("image_urls") or []) if u]) or image_count
     vid_n = len([u for u in (detail.get("video_urls") or []) if u]) or video_count
     footer = f"回复 {reply_n} · 赞 {like_n} · 图片 {img_n} · 视频 {vid_n}"
-    lines.append(f"[xhs_footer]{footer}[/xhs_footer]")
-    lines.append(wrapper_close)
+    lines.append(bb("footer", footer))
+    lines.append(f"[/{prefix}]")
 
     if platform == "t66y":
         raw_meta = detail.get("raw_json") if isinstance(detail.get("raw_json"), dict) else {}
         magnets = [clean_text(m) for m in (raw_meta.get("magnet_links") or []) if clean_text(m)]
         if magnets:
-            lines.append("[xhs_magnets]" + "".join(f"[xhs_magnet]{m}[/xhs_magnet]" for m in magnets) + "[/xhs_magnets]")
+            lines.append(bb("magnets", "".join(bb("magnet", m) for m in magnets)))
 
     if not title:
         title = bridge.truncate_title(clean_text(detail.get("title")) or f"{platform} 帖子")
