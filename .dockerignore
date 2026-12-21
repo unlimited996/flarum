@@ -1,0 +1,11 @@
+.git
+.github
+.idea
+.temp
+.gitignore
+config.php
+vendor
+composer.lock
+storage
+public/assets
+*.log
