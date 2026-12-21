@@ -7,6 +7,7 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 COPY app.py /app/app.py
+COPY xhs_importer.py /app/xhs_importer.py
 
 RUN mkdir -p /cache \
     && addgroup -S bridge \

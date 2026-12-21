@@ -670,6 +670,11 @@ def main() -> int:
 
     threading.Thread(target=loop, name="feed-refresh", daemon=True).start()
     try:
+        import xhs_importer
+        threading.Thread(target=xhs_importer.run_loop, args=(store,), name="xhs-api-import", daemon=True).start()
+    except Exception as exc:
+        log(f"xhs-api importer disabled: {exc}")
+    try:
         while True:
             time.sleep(3600)
     except KeyboardInterrupt:

@@ -9,6 +9,28 @@
   "detail_cache_seconds": 86400,
   "http_timeout_seconds": 20,
   "max_workers": 4,
+  "xhs_api": {
+    "enabled": false,
+    "platform": "xhs",
+    "flarum_api_base": "http://flarum/api",
+    "flarum_admin_user": "admin",
+    "flarum_admin_password": "",
+    "flarum_admin_token": "",
+    "flarum_tag_ids": [2],
+    "interval_seconds": 300,
+    "initial_delay_seconds": 15,
+    "max_items_per_run": 20,
+    "scan_limit": 200,
+    "skip_existing_titles": true,
+    "upload_avatar": true,
+    "ensure_exempt_group": true,
+    "exempt_group_name": "导入用户",
+    "exempt_existing_group_ids": [4],
+    "moderation_exempt_existing_group_ids": [1],
+    "default_user_group_ids": [3],
+    "post_delay_seconds": 2,
+    "state_file": "/cache/xhs-api-state.json"
+  },
   "platforms": {
     "xhs": {
       "enabled": true,

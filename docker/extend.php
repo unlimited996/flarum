@@ -15,14 +15,34 @@
  * file/database/sync behavior.
  */
 
+require_once __DIR__.'/XhsFlarum.php';
+
 use Flarum\Extend;
 use FoF\Redis\Extend\Redis;
 use s9e\TextFormatter\Configurator;
 
 $flarumExtenders = [
+    (new Extend\ServiceProvider())->register(\FlarumXhs\XhsServiceProvider::class),
+    (new Extend\Frontend('forum'))->css(__DIR__.'/xhs-post.less'),
     (new Extend\Formatter())
         ->configure(function (Configurator $configurator) {
             $configurator->BBCodes->addCustom('[video]{URL}[/video]', '<video controls="" preload="metadata" src="{URL}"/>');
+            $configurator->BBCodes->addCustom('[xhs]{TEXT}[/xhs]', '<article class="xhs-card">{TEXT}</article>');
+            $configurator->BBCodes->addCustom('[xhs_head]{TEXT}[/xhs_head]', '<header class="xhs-head">{TEXT}</header>');
+            $configurator->BBCodes->addCustom('[xhs_avatar]{URL}[/xhs_avatar]', '<img class="xhs-avatar" src="{URL}" alt=""/>');
+            $configurator->BBCodes->addCustom('[xhs_author]{TEXT}[/xhs_author]', '<span class="xhs-author">{TEXT}</span>');
+            $configurator->BBCodes->addCustom('[xhs_time]{TEXT}[/xhs_time]', '<span class="xhs-time">{TEXT}</span>');
+            $configurator->BBCodes->addCustom('[xhs_source]{URL}[/xhs_source]', '<a class="xhs-source" href="{URL}" target="_blank" rel="noopener noreferrer">查看原文</a>');
+            $configurator->BBCodes->addCustom('[xhs_title]{TEXT}[/xhs_title]', '<h2 class="xhs-title">{TEXT}</h2>');
+            $configurator->BBCodes->addCustom('[xhs_body]{TEXT}[/xhs_body]', '<div class="xhs-body">{TEXT}</div>');
+            $configurator->BBCodes->addCustom('[xhs_gallery]{TEXT}[/xhs_gallery]', '<div class="xhs-gallery">{TEXT}</div>');
+            $configurator->BBCodes->addCustom('[xhs_img]{URL}[/xhs_img]', '<img class="xhs-img" src="{URL}" alt=""/>');
+            $configurator->BBCodes->addCustom('[xhs_video]{URL}[/xhs_video]', '<video class="xhs-video" controls="" preload="metadata" playsinline="" src="{URL}"/>');
+            $configurator->BBCodes->addCustom('[xhs_tags]{TEXT}[/xhs_tags]', '<div class="xhs-tags">{TEXT}</div>');
+            $configurator->BBCodes->addCustom('[xhs_tag]{TEXT}[/xhs_tag]', '<span class="xhs-tag">{TEXT}</span>');
+            $configurator->BBCodes->addCustom('[xhs_footer]{TEXT}[/xhs_footer]', '<footer class="xhs-footer">{TEXT}</footer>');
+            $configurator->BBCodes->addCustom('[xhs_likes]{TEXT}[/xhs_likes]', '<span class="xhs-likes">{TEXT}</span>');
+            $configurator->BBCodes->addCustom('[xhs_comments]{TEXT}[/xhs_comments]', '<span class="xhs-comments">{TEXT}</span>');
         }),
 ];
 

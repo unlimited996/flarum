@@ -281,6 +281,7 @@ if [ "$FIRST_INSTALL" = "1" ]; then
                 "forum_title" => $title,
                 "welcome_title" => "欢迎来到 " . $title,
                 "welcome_message" => "这是一个全新的 Flarum 中文社区。登录管理后台即可自定义站点设置、扩展与外观。",
+                "slug_driver_Flarum\\Discussion\\Discussion" => "id_only",
             ],
             "extensions" => implode(",", $extensions),
             "queue" => ["driver" => "sync"],

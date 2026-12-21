@@ -1,0 +1,762 @@
+#!/usr/bin/env python3
+"""XHS story importer: MediaCrawler library API -> Flarum JSON:API.
+
+Creates a Flarum user per XHS author (with avatar upload) and publishes each
+ready story as an XHS card post under that user's API token.
+
+State (authors/stories mapping) is kept in a JSON file on the cache volume.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import re
+import string
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import app as bridge
+
+STATE_LOCK = threading.Lock()
+TOPIC_RE = re.compile(r"#([^#\]\n]{1,120}?)\[话题\]#")
+BARE_TAG_RE = re.compile(r"(^|[\s　])#([A-Za-z0-9_\-一-龥]{1,30})(?=\s|$)")
+
+
+class FlarumError(Exception):
+    def __init__(self, status: int, body: str, method: str = "", path: str = ""):
+        super().__init__(f"{method} {path} -> HTTP {status}: {body[:400]}")
+        self.status = status
+        self.body = body
+
+
+class FlarumClient:
+    def __init__(self, conf: dict[str, Any]):
+        self.api_base = str(conf.get("flarum_api_base") or "http://flarum/api").rstrip("/")
+        self.admin_user = str(conf.get("flarum_admin_user") or "")
+        self.admin_password = str(conf.get("flarum_admin_password") or "")
+        self.admin_token = str(conf.get("flarum_admin_token") or "")
+        self._token_lock = threading.Lock()
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        token: str | None = None,
+        json_body: Any | None = None,
+        raw_body: bytes | None = None,
+        content_type: str | None = None,
+        timeout: float = 30.0,
+    ) -> tuple[int, Any]:
+        headers = {"Accept": "application/vnd.api+json, application/json", "User-Agent": "flarum-xhs-importer/1.0"}
+        if token:
+            headers["Authorization"] = "Token " + token
+        body = None
+        if json_body is not None:
+            body = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        elif raw_body is not None:
+            body = raw_body
+            if content_type:
+                headers["Content-Type"] = content_type
+        req = urllib.request.Request(self.api_base + path, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = resp.read()
+                status = resp.status
+        except urllib.error.HTTPError as exc:
+            data = exc.read()
+            raise FlarumError(exc.code, data.decode("utf-8", "replace"), method, path) from None
+        if not data:
+            return status, None
+        try:
+            return status, json.loads(data.decode("utf-8"))
+        except Exception:
+            return status, data.decode("utf-8", "replace")
+
+    def get_admin_token(self, force: bool = False) -> str:
+        with self._token_lock:
+            if self.admin_token and not force:
+                return self.admin_token
+            if not self.admin_user or not self.admin_password:
+                raise RuntimeError("flarum_admin_user / flarum_admin_password not configured")
+            _, payload = self.request(
+                "POST",
+                "/token",
+                json_body={"identification": self.admin_user, "password": self.admin_password},
+            )
+            token = str((payload or {}).get("token") or "")
+            if not token:
+                raise RuntimeError("admin login returned no token")
+            self.admin_token = token
+            return token
+
+    def login_user(self, username: str, password: str) -> str:
+        _, payload = self.request(
+            "POST",
+            "/token",
+            json_body={"identification": username, "password": password},
+        )
+        token = str((payload or {}).get("token") or "")
+        if not token:
+            raise RuntimeError("user login returned no token")
+        return token
+
+    def create_user(self, username: str, email: str, password: str) -> dict[str, Any]:
+        token = self.get_admin_token()
+        try:
+            _, payload = self.request(
+                "POST",
+                "/users",
+                token=token,
+                json_body={
+                    "data": {
+                        "type": "users",
+                        "attributes": {
+                            "username": username,
+                            "email": email,
+                            "password": password,
+                            "isEmailConfirmed": True,
+                        },
+                    }
+                },
+            )
+        except FlarumError as exc:
+            if exc.status == 401:
+                token = self.get_admin_token(force=True)
+                _, payload = self.request(
+                    "POST",
+                    "/users",
+                    token=token,
+                    json_body={
+                        "data": {
+                            "type": "users",
+                            "attributes": {
+                                "username": username,
+                                "email": email,
+                                "password": password,
+                                "isEmailConfirmed": True,
+                            },
+                        }
+                    },
+                )
+            else:
+                raise
+        return (payload or {}).get("data") or {}
+
+    def upload_avatar(self, user_id: int | str, image: bytes, filename: str, mime: str, token: str) -> dict[str, Any]:
+        boundary = "----flarum-xhs-" + hashlib.md5(image[:64] + str(time.time()).encode()).hexdigest()
+        parts = [
+            ("--" + boundary + "\r\n").encode(),
+            f'Content-Disposition: form-data; name="avatar"; filename="{filename}"\r\n'.encode(),
+            f"Content-Type: {mime}\r\n\r\n".encode(),
+            image,
+            ("\r\n--" + boundary + "--\r\n").encode(),
+        ]
+        body = b"".join(parts)
+        _, payload = self.request(
+            "POST",
+            f"/users/{user_id}/avatar",
+            token=token,
+            raw_body=body,
+            content_type="multipart/form-data; boundary=" + boundary,
+            timeout=60.0,
+        )
+        return (payload or {}).get("data") or {}
+
+    def get_user(self, user_id: int | str, token: str) -> dict[str, Any]:
+        _, payload = self.request("GET", f"/users/{user_id}", token=token)
+        return (payload or {}).get("data") or {}
+
+    def list_groups(self, token: str) -> list[dict[str, Any]]:
+        _, payload = self.request("GET", "/groups", token=token)
+        return (payload or {}).get("data") or []
+
+    def create_group(self, token: str, name: str) -> dict[str, Any]:
+        _, payload = self.request(
+            "POST",
+            "/groups",
+            token=token,
+            json_body={
+                "data": {
+                    "type": "groups",
+                    "attributes": {
+                        "nameSingular": name,
+                        "namePlural": name,
+                        "color": "#7c3aed",
+                        "icon": "fas fa-robot",
+                        "isHidden": True,
+                    },
+                }
+            },
+        )
+        return (payload or {}).get("data") or {}
+
+    def set_permission(self, token: str, permission: str, group_ids: list[int]) -> None:
+        self.request(
+            "POST",
+            "/permission",
+            token=token,
+            json_body={"permission": permission, "groupIds": [int(g) for g in group_ids]},
+        )
+
+    def set_settings(self, token: str, values: dict[str, Any]) -> None:
+        self.request("POST", "/settings", token=token, json_body=values)
+
+    def list_tag_ids(self) -> list[int]:
+        _, payload = self.request("GET", "/tags")
+        ids: list[int] = []
+        for item in (payload or {}).get("data") or []:
+            try:
+                ids.append(int(item.get("id")))
+            except Exception:
+                pass
+        return ids
+
+    def add_user_to_groups(self, token: str, user_id: int | str, group_ids: list[int]) -> None:
+        q = urllib.parse.urlencode([("include", "groups")])
+        _, payload = self.request("GET", f"/users/{user_id}?{q}", token=token)
+        data = (payload or {}).get("data") or {}
+        rel = ((data.get("relationships") or {}).get("groups") or {}).get("data") or []
+        current = {str(g.get("id")) for g in rel if isinstance(g, dict)}
+        for gid in group_ids:
+            current.add(str(gid))
+        self.request(
+            "PATCH",
+            f"/users/{user_id}",
+            token=token,
+            json_body={
+                "data": {
+                    "type": "users",
+                    "id": str(user_id),
+                    "relationships": {
+                        "groups": {"data": [{"type": "groups", "id": gid} for gid in sorted(current)]}
+                    },
+                }
+            },
+        )
+
+    def create_discussion(self, token: str, title: str, content: str, tag_ids: list[int]) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "type": "discussions",
+            "attributes": {"title": title, "content": content},
+        }
+        if tag_ids:
+            data["relationships"] = {
+                "tags": {"data": [{"type": "tags", "id": str(t)} for t in tag_ids]}
+            }
+        _, payload = self.request(
+            "POST",
+            "/discussions",
+            token=token,
+            json_body={"data": data},
+            timeout=60.0,
+        )
+        return (payload or {}).get("data") or {}
+
+    def list_discussion_titles(self) -> set[str]:
+        titles: set[str] = set()
+        offset = 0
+        limit = 50
+        while offset < 5000:
+            q = urllib.parse.urlencode([
+                ("page[limit]", limit),
+                ("page[offset]", offset),
+                ("sort", "-createdAt"),
+            ])
+            _, payload = self.request("GET", "/discussions?" + q)
+            items = (payload or {}).get("data") or []
+            for item in items:
+                title = ((item or {}).get("attributes") or {}).get("title")
+                if title:
+                    titles.add(normalize_title(title))
+            if len(items) < limit:
+                break
+            offset += limit
+        return titles
+
+
+def normalize_title(title: str) -> str:
+    return re.sub(r"\s+", " ", bridge.clean_text(title))
+
+
+def strip_topics(text: str) -> tuple[str, list[str]]:
+    topics: list[str] = []
+    seen: set[str] = set()
+
+    def push(name: str) -> None:
+        v = clean_tag(name)
+        if not v or len(v) > 40 or v in seen:
+            return
+        seen.add(v)
+        topics.append(v)
+
+    def on_topic(m: re.Match[str]) -> str:
+        push(m.group(1))
+        return " "
+
+    clean = TOPIC_RE.sub(on_topic, text or "")
+    clean = BARE_TAG_RE.sub(lambda m: m.group(1), clean)
+    clean = re.sub(r"[ \t]{2,}", " ", clean).strip()
+    return clean, topics
+
+
+def clean_tag(name: Any) -> str:
+    s = bridge.clean_text(name).lstrip("#").strip()
+    s = s.replace("[话题]#", "").strip()
+    return s
+
+
+def bbcode_text(value: Any) -> str:
+    text = bridge.clean_text(value)
+    # Avoid accidental BBCode parsing inside plain text fields.
+    return text.replace("[", "［").replace("]", "］")
+
+
+def format_source_time(ts_value: Any) -> str:
+    try:
+        num = float(ts_value)
+        if num > 1e12:
+            num = num / 1000.0
+        dt = datetime.fromtimestamp(num, tz=timezone(timedelta(hours=8)))
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+def author_key(detail: dict[str, Any]) -> str:
+    url = str(detail.get("author_url") or "").strip()
+    if url:
+        return "url:" + url
+    name = bridge.clean_text(detail.get("author"))
+    return "name:" + name
+
+
+def build_xhs_card(detail: dict[str, Any], videos: list[dict[str, Any]], conf: dict[str, Any], platform: str, avatar_url: str) -> tuple[str, str]:
+    media_base = str(conf.get("media_route_base_url") or bridge.DEFAULTS["media_route_base_url"])
+    chapters = sorted(detail.get("chapters") or [], key=lambda c: (int(c.get("seq_no") or 0), int(c.get("id") or 0)))
+    all_topics: list[str] = []
+    seen_topics: set[str] = set()
+
+    def add_topics(items: list[str]) -> None:
+        for item in items:
+            name = clean_tag(item)
+            if name and name not in seen_topics:
+                seen_topics.add(name)
+                all_topics.append(name)
+
+    raw_title = str(detail.get("title") or "")
+    clean_title, topics = strip_topics(raw_title)
+    add_topics(topics)
+
+    content_parts: list[str] = []
+    for ch in chapters:
+        ch_title, topics_t = strip_topics(bridge.clean_text(ch.get("title")))
+        add_topics(topics_t)
+        ch_content, topics_c = strip_topics(bridge.clean_text(ch.get("content")))
+        add_topics(topics_c)
+        part = "\n".join(p for p in (ch_title, ch_content) if p).strip()
+        if part:
+            content_parts.append(part)
+    body_text = "\n\n".join(content_parts)
+    for t in detail.get("tags") or []:
+        add_topics([t])
+
+    uploaded_videos = [v for v in videos if v.get("status") == "uploaded" and v.get("object_url")]
+    images: list[str] = []
+    has_image_media = False
+    for m in sorted(detail.get("media") or [], key=lambda m: (int(m.get("sort_order") or 0), int(m.get("id") or 0))):
+        mtype = (m.get("type") or "").lower()
+        if mtype == "video" and uploaded_videos:
+            continue
+        url = bridge.stable_media_url(m.get("backup_url"), media_base)
+        if not url:
+            continue
+        if mtype in ("image", "photo"):
+            has_image_media = True
+            images.append(url)
+        elif mtype == "video":
+            images.append(url)
+    if uploaded_videos and not has_image_media:
+        cover = bridge.stable_media_url(uploaded_videos[0].get("cover_url"), media_base)
+        if cover:
+            images.append(cover)
+    video_urls = [bridge.stable_media_url(v.get("object_url"), media_base) for v in uploaded_videos]
+    video_urls = [u for u in video_urls if u]
+
+    source_url = ""
+    for ch in chapters:
+        if ch.get("source_url"):
+            source_url = str(ch["source_url"]).strip()
+            break
+    if not source_url and detail.get("author_url"):
+        source_url = str(detail["author_url"]).strip()
+
+    title = bbcode_text(clean_title or raw_title)[:80]
+    author = bbcode_text(detail.get("author") or "")
+    time_str = format_source_time(detail.get("publish_ts"))
+
+    lines: list[str] = ["[xhs]", "[xhs_head]"]
+    if avatar_url and not re.search(r"[\[\]\s]", avatar_url):
+        lines.append(f"[xhs_avatar]{avatar_url}[/xhs_avatar]")
+    if author:
+        lines.append(f"[xhs_author]{author}[/xhs_author]")
+    if time_str:
+        lines.append(f"[xhs_time]{time_str}[/xhs_time]")
+    if source_url:
+        lines.append(f"[xhs_source]{source_url}[/xhs_source]")
+    lines.append("[/xhs_head]")
+    if title:
+        lines.append(f"[xhs_title]{title}[/xhs_title]")
+    if body_text:
+        lines.append(f"[xhs_body]{bbcode_text(body_text)}[/xhs_body]")
+    if images:
+        lines.append("[xhs_gallery]" + "".join(f"[xhs_img]{u}[/xhs_img]" for u in images) + "[/xhs_gallery]")
+    for vurl in video_urls:
+        lines.append(f"[xhs_video]{vurl}[/xhs_video]")
+    if all_topics:
+        lines.append("[xhs_tags]" + "".join(f"[xhs_tag]#{bbcode_text(t)}[/xhs_tag]" for t in all_topics[:30]) + "[/xhs_tags]")
+    likes = detail.get("like_count")
+    comments = detail.get("comment_count")
+    footer_parts = []
+    if likes is not None:
+        footer_parts.append(f"[xhs_likes]点赞 {int(likes or 0)}[/xhs_likes]")
+    if comments is not None:
+        footer_parts.append(f"[xhs_comments]评论 {int(comments or 0)}[/xhs_comments]")
+    if footer_parts:
+        lines.append("[xhs_footer]" + "".join(footer_parts) + "[/xhs_footer]")
+    lines.append("[/xhs]")
+    return "".join(lines), title
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    with STATE_LOCK:
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    data.setdefault("authors", {})
+                    data.setdefault("stories", {})
+                    return data
+            except Exception as exc:
+                bridge.log(f"xhs-api: state load failed: {exc}")
+        return {"authors": {}, "stories": {}}
+
+
+def save_state(path: Path, state: dict[str, Any]) -> None:
+    with STATE_LOCK:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception as exc:
+            bridge.log(f"xhs-api: state save failed: {exc}")
+
+
+def download_bytes(url: str, timeout: float = 20.0, max_bytes: int = 8 * 1024 * 1024) -> tuple[bytes, str]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            "Referer": "https://www.xiaohongshu.com/",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise RuntimeError("avatar image too large")
+        ctype = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+        return data, ctype
+
+
+def ensure_exempt_group(client: FlarumClient, state: dict[str, Any], xcfg: dict[str, Any], state_path: Path) -> int | None:
+    if not xcfg.get("ensure_exempt_group", True):
+        return None
+    name = str(xcfg.get("exempt_group_name") or "导入用户")
+    token = client.get_admin_token()
+    gid: int | None = None
+    for group in client.list_groups(token):
+        attrs = group.get("attributes") or {}
+        if attrs.get("nameSingular") == name or attrs.get("namePlural") == name:
+            try:
+                gid = int(group.get("id"))
+            except Exception:
+                gid = None
+            break
+    if gid is None:
+        created = client.create_group(token, name)
+        try:
+            gid = int(created.get("id"))
+        except Exception:
+            gid = None
+        if gid is None:
+            raise RuntimeError("could not create exempt group")
+        bridge.log(f"xhs-api: created exempt group {name} (id={gid})")
+    existing_ids = [int(x) for x in (xcfg.get("exempt_existing_group_ids") or [4])]
+    hide_groups = sorted(set(existing_ids + [gid]))
+    client.set_permission(token, "discussion.hide", hide_groups)
+    try:
+        exempt_setting_ids = sorted(set(int(x) for x in (xcfg.get("moderation_exempt_existing_group_ids") or [1]) + [gid]))
+        client.set_settings(token, {"moderationai.exempt_groups": json.dumps(exempt_setting_ids)})
+    except Exception as exc:
+        bridge.log(f"xhs-api: set moderationai.exempt_groups failed: {exc}")
+    if state.get("exempt_group_id") != gid:
+        state["exempt_group_id"] = gid
+        save_state(state_path, state)
+    return gid
+
+
+def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str, Any], conf: dict[str, Any], state_path: Path, exempt_gid: int | None) -> dict[str, Any] | None:
+    key = author_key(detail)
+    authors = state["authors"]
+    rec = authors.get(key)
+    if rec and rec.get("username") and rec.get("password"):
+        if not rec.get("token"):
+            try:
+                rec["token"] = client.login_user(rec["username"], rec["password"])
+                save_state(state_path, state)
+            except Exception as exc:
+                bridge.log(f"xhs-api: login existing author {rec.get('username')} failed: {exc}")
+                return None
+        if not rec.get("avatar_url") and rec.get("id") and conf.get("upload_avatar", True) and detail.get("author_avatar"):
+            upload_author_avatar(client, state, rec, detail, state_path)
+        if exempt_gid and not rec.get("exempt_group_added") and rec.get("id"):
+            try:
+                seed_groups = [int(x) for x in (conf.get("default_user_group_ids") or [3])]
+                client.add_user_to_groups(client.get_admin_token(), rec["id"], seed_groups + [exempt_gid])
+                rec["exempt_group_added"] = True
+                save_state(state_path, state)
+            except Exception as exc:
+                bridge.log(f"xhs-api: add exempt group to {rec.get('username')} failed: {exc}")
+                return None
+        return rec
+
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
+    username = "xhs_" + digest
+    email = f"{username}@import.local"
+    password = "".join(random.SystemRandom().choice(string.ascii_letters + string.digits) for _ in range(24))
+    try:
+        data = client.create_user(username, email, password)
+        uid = data.get("id")
+        if not uid:
+            bridge.log(f"xhs-api: create user returned no id for {key}")
+            return None
+        rec = {
+            "id": str(uid),
+            "username": username,
+            "email": email,
+            "password": password,
+            "token": "",
+            "avatar_url": "",
+            "source_name": bridge.clean_text(detail.get("author")),
+        }
+        if exempt_gid:
+            seed_groups = [int(x) for x in (conf.get("default_user_group_ids") or [3])]
+            client.add_user_to_groups(client.get_admin_token(), rec["id"], seed_groups + [exempt_gid])
+            rec["exempt_group_added"] = True
+        rec["token"] = client.login_user(username, password)
+        rec["avatar_url"] = str(((data.get("attributes") or {}).get("avatarUrl") or ""))
+        authors[key] = rec
+        save_state(state_path, state)
+        bridge.log(f"xhs-api: created user {username} (id={uid}) for {rec['source_name']}")
+    except Exception as exc:
+        bridge.log(f"xhs-api: create user failed for {key}: {exc}")
+        return None
+
+    if conf.get("upload_avatar", True) and detail.get("author_avatar"):
+        upload_author_avatar(client, state, rec, detail, state_path)
+    return rec
+
+
+def upload_author_avatar(client: FlarumClient, state: dict[str, Any], rec: dict[str, Any], detail: dict[str, Any], state_path: Path) -> None:
+    if rec.get("avatar_url"):
+        return
+    source_url = str(detail.get("author_avatar") or "").strip()
+    if not source_url:
+        return
+    try:
+        image, mime = download_bytes(source_url)
+        ext = "webp" if "webp" in mime else ("png" if "png" in mime else "jpg")
+        filename = f"avatar-{rec.get('id')}.{ext}"
+        token = client.get_admin_token()
+        try:
+            data = client.upload_avatar(rec["id"], image, filename, mime, token)
+        except FlarumError as exc:
+            if exc.status in (401, 403):
+                token = client.login_user(rec["username"], rec["password"])
+                rec["token"] = token
+                data = client.upload_avatar(rec["id"], image, filename, mime, token)
+            else:
+                raise
+        avatar_url = str(((data.get("attributes") or {}).get("avatarUrl") or ""))
+        if not avatar_url:
+            user = client.get_user(rec["id"], client.get_admin_token())
+            avatar_url = str(((user.get("attributes") or {}).get("avatarUrl") or ""))
+        if avatar_url:
+            rec["avatar_url"] = avatar_url
+            save_state(state_path, state)
+            bridge.log(f"xhs-api: uploaded avatar for {rec['username']}: {avatar_url}")
+        else:
+            bridge.log(f"xhs-api: avatar upload returned no avatarUrl for {rec['username']}")
+    except Exception as exc:
+        bridge.log(f"xhs-api: avatar upload failed for {rec.get('username')}: {exc}")
+
+
+def sync_once(store: Any) -> None:
+    conf_root, _ = store.snapshot()
+    xcfg = conf_root.get("xhs_api") or {}
+    if not isinstance(xcfg, dict) or not xcfg.get("enabled", False):
+        return
+    platform = str(xcfg.get("platform") or "xhs")
+    state_path = Path(str(xcfg.get("state_file") or (bridge.CACHE_DIR / "xhs-api-state.json")))
+    state = load_state(state_path)
+    client = FlarumClient(xcfg)
+
+    library_base = str(conf_root.get("library_base_url") or bridge.DEFAULTS["library_base_url"])
+    media_base = str(conf_root.get("media_route_base_url") or bridge.DEFAULTS["media_route_base_url"])
+    timeout = float(conf_root.get("http_timeout_seconds", bridge.DEFAULTS["http_timeout_seconds"]))
+    cache_ttl = int(conf_root.get("detail_cache_seconds", bridge.DEFAULTS["detail_cache_seconds"]))
+    workers = max(1, int(conf_root.get("max_workers", bridge.DEFAULTS["max_workers"])))
+    max_items = max(1, int(xcfg.get("max_items_per_run", 20)))
+    scan_limit = max(max_items, int(xcfg.get("scan_limit", 200)))
+    tag_ids = [int(t) for t in (xcfg.get("flarum_tag_ids") or []) if str(t).isdigit()]
+    if not tag_ids:
+        try:
+            tag_ids = client.list_tag_ids()[:1]
+        except Exception as exc:
+            bridge.log(f"xhs-api: cannot load tags: {exc}")
+            return
+    skip_existing = bool(xcfg.get("skip_existing_titles", True))
+    delay = float(xcfg.get("post_delay_seconds", 2.0))
+
+    try:
+        exempt_gid = ensure_exempt_group(client, state, xcfg, state_path)
+    except Exception as exc:
+        bridge.log(f"xhs-api: exempt group setup failed, aborting this run: {exc}")
+        return
+
+    existing_titles: set[str] = set()
+    if skip_existing:
+        try:
+            existing_titles = client.list_discussion_titles()
+        except Exception as exc:
+            bridge.log(f"xhs-api: cannot load existing discussion titles, aborting this run: {exc}")
+            return
+
+    list_items: list[dict[str, Any]] = []
+    page = 1
+    page_size = min(100, scan_limit)
+    while len(list_items) < scan_limit:
+        q = urllib.parse.urlencode({"platform": platform, "page": page, "page_size": page_size, "sort": "publish"})
+        payload = bridge.http_json(f"{library_base.rstrip('/')}/library/api/stories?{q}", timeout)
+        batch = payload.get("items") or []
+        list_items.extend(batch)
+        total = int(payload.get("total") or 0)
+        if len(batch) < page_size or len(list_items) >= total or not batch:
+            break
+        page += 1
+
+    # Process oldest -> newest among the scanned window.
+    list_items.reverse()
+    processed = 0
+    for item in list_items:
+        if processed >= max_items:
+            break
+        try:
+            sid = int(item.get("id"))
+        except Exception:
+            continue
+        if str(sid) in state["stories"]:
+            continue
+        try:
+            detail = bridge.fetch_story_detail(library_base, sid, timeout, cache_ttl)
+        except Exception as exc:
+            bridge.log(f"xhs-api: story {sid} detail failed: {exc}")
+            continue
+        title = normalize_title(str(detail.get("title") or ""))
+        if skip_existing and title and normalize_title(title) in existing_titles:
+            state["stories"][str(sid)] = {"skipped": "existing-title", "at": datetime.now(timezone.utc).isoformat()}
+            save_state(state_path, state)
+            continue
+        videos: list[dict[str, Any]] = []
+        if bridge.story_has_video(detail):
+            try:
+                videos = bridge.fetch_story_videos(library_base, sid, timeout, cache_ttl)
+            except Exception as exc:
+                bridge.log(f"xhs-api: story {sid} videos failed: {exc}")
+                continue
+        ok, reason = bridge.story_readiness(detail, videos, {"require_media_complete": True, "allowed_statuses": ["active"]})
+        if not ok:
+            bridge.log(f"xhs-api: story {sid} not ready ({reason})")
+            continue
+        author = ensure_author(client, state, detail, xcfg, state_path, exempt_gid)
+        if not author:
+            continue
+        avatar_url = str(author.get("avatar_url") or "")
+        if not avatar_url and detail.get("author_avatar"):
+            avatar_url = str(detail.get("author_avatar"))
+        card_content, card_title = build_xhs_card(detail, videos, conf_root, platform, avatar_url)
+        if not card_title:
+            card_title = bridge.truncate_title(str(detail.get("title") or ""))
+        card_title = card_title[:80]
+        while len(card_title) < 3:
+            card_title += " x"
+        try:
+            token = str(author.get("token") or "")
+            if not token:
+                token = client.login_user(author["username"], author["password"])
+                author["token"] = token
+            try:
+                data = client.create_discussion(token, card_title, card_content, tag_ids)
+            except FlarumError as exc:
+                if exc.status == 401:
+                    token = client.login_user(author["username"], author["password"])
+                    author["token"] = token
+                    data = client.create_discussion(token, card_title, card_content, tag_ids)
+                else:
+                    raise
+            did = data.get("id")
+            if not did:
+                bridge.log(f"xhs-api: story {sid} create discussion returned no id")
+                continue
+            state["stories"][str(sid)] = {
+                "discussion_id": str(did),
+                "user_id": str(author.get("id")),
+                "title": card_title,
+                "imported_at": datetime.now(timezone.utc).isoformat(),
+            }
+            existing_titles.add(normalize_title(card_title))
+            save_state(state_path, state)
+            processed += 1
+            bridge.log(f"xhs-api: published story {sid} as discussion {did} under {author.get('username')} ({card_title})")
+            if delay > 0:
+                time.sleep(delay)
+        except Exception as exc:
+            bridge.log(f"xhs-api: story {sid} publish failed: {exc}")
+
+
+def run_loop(store: Any) -> None:
+    while True:
+        try:
+            conf, _ = store.snapshot()
+            xcfg = conf.get("xhs_api") or {}
+            if not isinstance(xcfg, dict) or not xcfg.get("enabled", False):
+                time.sleep(60)
+                continue
+            time.sleep(max(5, float(xcfg.get("initial_delay_seconds", 15))))
+            sync_once(store)
+            interval = max(30, float(xcfg.get("interval_seconds", 300)))
+        except Exception as exc:
+            bridge.log(f"xhs-api: loop error: {exc}")
+            interval = 60
+        time.sleep(interval)
