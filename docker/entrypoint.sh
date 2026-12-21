@@ -114,6 +114,19 @@ start_queue_worker() {
     ) &
 }
 
+start_scheduler() {
+    log "启动 Flarum 调度器（每 60 秒执行 schedule:run）..."
+    (
+        sleep 5
+        while true; do
+            if ! run_php php flarum schedule:run; then
+                log "警告: schedule:run 执行失败"
+            fi
+            sleep 60
+        done
+    ) &
+}
+
 configure_meilisearch() {
     [ -n "$MEILI_URL" ] || return 0
 
@@ -343,6 +356,7 @@ else
 fi
 
 start_queue_worker
+start_scheduler
 
 log "启动 Apache..."
 exec apache2-foreground
