@@ -28,8 +28,14 @@ $flarumExtenders = [
         ->configure(function (Configurator $configurator) {
             $configurator->BBCodes->addCustom('[video]{URL}[/video]', '<video controls="" preload="metadata" src="{URL}"/>');
             $configurator->BBCodes->addCustom('[xhs]{TEXT}[/xhs]', '<article class="xhs-card">{TEXT}</article>');
+            $configurator->BBCodes->addCustom('[xhs_haijiao]{TEXT}[/xhs_haijiao]', '<article class="xhs-card xhs-card--haijiao">{TEXT}</article>');
+            $configurator->BBCodes->addCustom('[xhs_t66y]{TEXT}[/xhs_t66y]', '<article class="xhs-card xhs-card--t66y">{TEXT}</article>');
             $configurator->BBCodes->addCustom('[xhs_head]{TEXT}[/xhs_head]', '<header class="xhs-head">{TEXT}</header>');
             $configurator->BBCodes->addCustom('[xhs_avatar]{URL}[/xhs_avatar]', '<img class="xhs-avatar" src="{URL}" alt=""/>');
+            $configurator->BBCodes->addCustom('[xhs_initial]{TEXT}[/xhs_initial]', '<span class="xhs-avatar xhs-avatar-initial">{TEXT}</span>');
+            $configurator->BBCodes->addCustom('[xhs_external]{URL}[/xhs_external]', '<a class="xhs-external" href="{URL}" target="_blank" rel="noopener noreferrer">外部内容 · 在外部网站打开</a>');
+            $configurator->BBCodes->addCustom('[xhs_magnets]{TEXT}[/xhs_magnets]', '<section class="xhs-card xhs-magnets"><h3>磁力链接</h3><div class="xhs-magnet-list">{TEXT}</div></section>');
+            $configurator->BBCodes->addCustom('[xhs_magnet]{TEXT}[/xhs_magnet]', '<div class="xhs-magnet">{TEXT}</div>');
             $configurator->BBCodes->addCustom('[xhs_author]{TEXT}[/xhs_author]', '<span class="xhs-author">{TEXT}</span>');
             $configurator->BBCodes->addCustom('[xhs_time]{TEXT}[/xhs_time]', '<span class="xhs-time">{TEXT}</span>');
             $configurator->BBCodes->addCustom('[xhs_source]{URL}[/xhs_source]', '<a class="xhs-source" href="{URL}" target="_blank" rel="noopener noreferrer">查看原文</a>');

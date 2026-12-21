@@ -26,6 +26,8 @@ from typing import Any
 
 import app as bridge
 
+clean_text = bridge.clean_text
+
 STATE_LOCK = threading.Lock()
 TOPIC_RE = re.compile(r"#([^#\]\n]{1,120}?)\[话题\]#")
 BARE_TAG_RE = re.compile(r"(^|[\s　])#([A-Za-z0-9_\-一-龥]{1,30})(?=\s|$)")
@@ -332,12 +334,14 @@ def format_source_time(ts_value: Any) -> str:
         return ""
 
 
-def author_key(detail: dict[str, Any]) -> str:
+def author_key(detail: dict[str, Any], platform: str = "xhs") -> str:
+    if platform == "haijiao" and detail.get("author_id"):
+        return "haijiao:author:" + str(detail.get("author_id"))
     url = str(detail.get("author_url") or "").strip()
-    if url:
+    if platform == "xhs" and url:
         return "url:" + url
     name = bridge.clean_text(detail.get("author"))
-    return "name:" + name
+    return f"{platform}:name:{name}"
 
 
 def build_xhs_card(detail: dict[str, Any], videos: list[dict[str, Any]], conf: dict[str, Any], platform: str, avatar_url: str) -> tuple[str, str]:
@@ -423,7 +427,7 @@ def build_xhs_card(detail: dict[str, Any], videos: list[dict[str, Any]], conf: d
     for vurl in video_urls:
         lines.append(f"[xhs_video]{vurl}[/xhs_video]")
     if all_topics:
-        lines.append("[xhs_tags]" + "".join(f"[xhs_tag]#{bbcode_text(t)}[/xhs_tag]" for t in all_topics[:30]) + "[/xhs_tags]")
+        lines.append("[xhs_tags]" + "".join(f"[xhs_tag]{bbcode_text(t)}[/xhs_tag]" for t in all_topics[:30]) + "[/xhs_tags]")
     likes = detail.get("like_count")
     comments = detail.get("comment_count")
     footer_parts = []
@@ -516,8 +520,8 @@ def ensure_exempt_group(client: FlarumClient, state: dict[str, Any], xcfg: dict[
     return gid
 
 
-def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str, Any], conf: dict[str, Any], state_path: Path, exempt_gid: int | None) -> dict[str, Any] | None:
-    key = author_key(detail)
+def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str, Any], conf: dict[str, Any], state_path: Path, exempt_gid: int | None, platform: str = "xhs", username_prefix: str | None = None) -> dict[str, Any] | None:
+    key = author_key(detail, platform)
     authors = state["authors"]
     rec = authors.get(key)
     if rec and rec.get("username") and rec.get("password"):
@@ -542,7 +546,8 @@ def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str,
         return rec
 
     digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
-    username = "xhs_" + digest
+    prefix = username_prefix or {"xhs": "xhs_", "haijiao": "hj_", "t66y": "t66y_"}.get(platform, "imp_")
+    username = prefix + digest
     email = f"{username}@import.local"
     password = "".join(random.SystemRandom().choice(string.ascii_letters + string.digits) for _ in range(24))
     try:
@@ -612,7 +617,280 @@ def upload_author_avatar(client: FlarumClient, state: dict[str, Any], rec: dict[
         bridge.log(f"xhs-api: avatar upload failed for {rec.get('username')}: {exc}")
 
 
-def sync_once(store: Any) -> None:
+def format_pub_time(raw: Any, ts: Any = None) -> str:
+    if raw:
+        s = str(raw).strip().replace("T", " ")
+        if len(s) >= 16:
+            return s[:16]
+        return s
+    try:
+        num = float(ts or 0)
+        if num > 1e12:
+            num /= 1000.0
+        if num > 0:
+            return datetime.fromtimestamp(num, tz=timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        pass
+    return ""
+
+
+def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, Any], conf_root: dict[str, Any], avatar_url: str = "") -> tuple[str, str, str]:
+    media_base = str(conf_root.get("media_route_base_url") or bridge.DEFAULTS["media_route_base_url"]).rstrip("/")
+    blocks = detail.get("content_blocks") or []
+    if not blocks and detail.get("content_text"):
+        blocks = [{"type": "text", "text": detail.get("content_text")}]
+    if not blocks:
+        return "", "", "empty-content"
+
+    require_image_backup = bool(xcfg.get("require_image_backup", True))
+    require_video_backup = bool(xcfg.get("require_video_backup", True))
+    video_map = {str(v.get("source_url") or ""): v for v in (detail.get("videos") or []) if isinstance(v, dict)}
+
+    body_parts: list[str] = []
+    image_count = 0
+    video_count = 0
+    seen_videos: set[str] = set()
+    seen_external: set[str] = set()
+    for b in blocks:
+        btype = str(b.get("type") or "")
+        if btype == "text":
+            text = clean_text(b.get("text"))
+            if text:
+                body_parts.append(f"[xhs_body]{bbcode_text(text)}[/xhs_body]")
+        elif btype == "images":
+            urls = [str(u).strip() for u in (b.get("urls") or []) if str(u or "").strip()]
+            rendered: list[str] = []
+            for raw_url in urls:
+                if require_image_backup and not (raw_url.startswith("/library/api/") or raw_url.startswith(media_base + "/library/api/")):
+                    return "", "", "image-backup-incomplete"
+                url = bridge.stable_media_url(raw_url, media_base)
+                if url:
+                    rendered.append(url)
+            if rendered:
+                image_count += len(rendered)
+                body_parts.append("[xhs_gallery]" + "".join(f"[xhs_img]{u}[/xhs_img]" for u in rendered) + "[/xhs_gallery]")
+        elif btype == "video":
+            src_url = str(b.get("url") or "").strip()
+            if not src_url or src_url in seen_videos:
+                continue
+            seen_videos.add(src_url)
+            v = video_map.get(src_url) or {}
+            object_url = str(v.get("object_url") or "").strip()
+            uploaded = (v.get("status") == "uploaded") and bool(object_url)
+            if require_video_backup and not uploaded:
+                return "", "", "video-not-uploaded"
+            if uploaded:
+                vurl = bridge.stable_media_url(object_url, media_base)
+            elif xcfg.get("allow_source_video", False):
+                vurl = bridge.stable_media_url(src_url, media_base)
+            else:
+                return "", "", "video-not-uploaded"
+            body_parts.append(f"[xhs_video]{vurl}[/xhs_video]")
+            video_count += 1
+        elif btype == "external":
+            ext_url = str(b.get("url") or "").strip()
+            if not ext_url or ext_url in seen_external:
+                continue
+            seen_external.add(ext_url)
+            body_parts.append(f"[xhs_external]{ext_url}[/xhs_external]")
+
+    if not body_parts:
+        return "", "", "empty-content"
+
+    author = clean_text(detail.get("author")) or "?"
+    initial = author[:1].upper() if author else "?"
+    time_str = format_pub_time(detail.get("published_at"), detail.get("published_ts"))
+    if platform == "haijiao":
+        node = clean_text(detail.get("node_name"))
+    else:
+        node = clean_text(detail.get("cate_name")) or clean_text(detail.get("category_name"))
+    meta_line = " · ".join(x for x in (time_str, node) if x)
+    source_url = str(detail.get("source_url") or "").strip()
+
+    wrapper_open = "[xhs_haijiao]" if platform == "haijiao" else "[xhs_t66y]"
+    wrapper_close = "[/xhs_haijiao]" if platform == "haijiao" else "[/xhs_t66y]"
+    lines: list[str] = [wrapper_open, "[xhs_head]"]
+    if avatar_url and not re.search(r"[\[\]\s]", avatar_url):
+        lines.append(f"[xhs_avatar]{avatar_url}[/xhs_avatar]")
+    else:
+        lines.append(f"[xhs_initial]{bbcode_text(initial)}[/xhs_initial]")
+    lines.append(f"[xhs_author]{bbcode_text(author)}[/xhs_author]")
+    if meta_line:
+        lines.append(f"[xhs_time]{bbcode_text(meta_line)}[/xhs_time]")
+    if source_url:
+        lines.append(f"[xhs_source]{source_url}[/xhs_source]")
+    lines.append("[/xhs_head]")
+
+    title = bbcode_text(clean_text(detail.get("title")))[:80]
+    if title:
+        lines.append(f"[xhs_title]{title}[/xhs_title]")
+    lines.extend(body_parts)
+
+    tags: list[str] = []
+    for t in detail.get("tags") or []:
+        s = clean_tag(t)
+        if s and s not in tags:
+            tags.append(s)
+    if tags:
+        lines.append("[xhs_tags]" + "".join(f"[xhs_tag]{bbcode_text(t)}[/xhs_tag]" for t in tags[:30]) + "[/xhs_tags]")
+
+    reply_n = int(detail.get("reply_count") or 0)
+    like_n = int(detail.get("like_count") or 0)
+    img_n = len([u for u in (detail.get("image_urls") or []) if u]) or image_count
+    vid_n = len([u for u in (detail.get("video_urls") or []) if u]) or video_count
+    footer = f"回复 {reply_n} · 赞 {like_n} · 图片 {img_n} · 视频 {vid_n}"
+    lines.append(f"[xhs_footer]{footer}[/xhs_footer]")
+    lines.append(wrapper_close)
+
+    if platform == "t66y":
+        raw_meta = detail.get("raw_json") if isinstance(detail.get("raw_json"), dict) else {}
+        magnets = [clean_text(m) for m in (raw_meta.get("magnet_links") or []) if clean_text(m)]
+        if magnets:
+            lines.append("[xhs_magnets]" + "".join(f"[xhs_magnet]{m}[/xhs_magnet]" for m in magnets) + "[/xhs_magnets]")
+
+    if not title:
+        title = bridge.truncate_title(clean_text(detail.get("title")) or f"{platform} 帖子")
+    return "".join(lines), title, ""
+
+
+def sync_community_once(store: Any, cfg_key: str) -> None:
+    conf_root, _ = store.snapshot()
+    xcfg = conf_root.get(cfg_key) or {}
+    if not isinstance(xcfg, dict) or not xcfg.get("enabled", False):
+        return
+    platform = str(xcfg.get("platform") or cfg_key.replace("_api", ""))
+    prefix = f"{platform}-api"
+    state_path = Path(str(xcfg.get("state_file") or (bridge.CACHE_DIR / f"{platform}-api-state.json")))
+    state = load_state(state_path)
+    client = FlarumClient(xcfg)
+
+    library_base = str(conf_root.get("library_base_url") or bridge.DEFAULTS["library_base_url"]).rstrip("/")
+    timeout = float(conf_root.get("http_timeout_seconds", bridge.DEFAULTS["http_timeout_seconds"]))
+    max_items = max(1, int(xcfg.get("max_items_per_run", 10)))
+    scan_limit = max(max_items, int(xcfg.get("scan_limit", 100)))
+    tag_ids = [int(t) for t in (xcfg.get("flarum_tag_ids") or []) if str(t).isdigit()]
+    if not tag_ids:
+        try:
+            tag_ids = client.list_tag_ids()[:1]
+        except Exception as exc:
+            bridge.log(f"{prefix}: cannot load tags: {exc}")
+            return
+    skip_existing = bool(xcfg.get("skip_existing_titles", True))
+    delay = float(xcfg.get("post_delay_seconds", 2.0))
+    api_path = "haijiao/items" if platform == "haijiao" else "t66y/cdp/items"
+
+    try:
+        exempt_gid = ensure_exempt_group(client, state, xcfg, state_path)
+    except Exception as exc:
+        bridge.log(f"{prefix}: exempt group setup failed, aborting this run: {exc}")
+        return
+
+    existing_titles: set[str] = set()
+    if skip_existing:
+        try:
+            existing_titles = client.list_discussion_titles()
+        except Exception as exc:
+            bridge.log(f"{prefix}: cannot load existing discussion titles, aborting this run: {exc}")
+            return
+
+    list_items: list[dict[str, Any]] = []
+    page = 1
+    page_size = min(100, scan_limit)
+    while len(list_items) < scan_limit:
+        q = urllib.parse.urlencode({"page": page, "size": page_size})
+        payload = bridge.http_json(f"{library_base}/library/api/{api_path}?{q}", timeout)
+        batch = payload.get("items") or []
+        list_items.extend(batch)
+        total = int(payload.get("total") or 0)
+        if len(batch) < page_size or len(list_items) >= total or not batch:
+            break
+        page += 1
+
+    list_items.reverse()
+    processed = 0
+    for item in list_items:
+        if processed >= max_items:
+            break
+        try:
+            sid = int(item.get("id"))
+        except Exception:
+            continue
+        if str(sid) in state["stories"]:
+            continue
+        try:
+            detail = bridge.http_json(f"{library_base}/library/api/{api_path}/{sid}", timeout)
+        except Exception as exc:
+            bridge.log(f"{prefix}: item {sid} detail failed: {exc}")
+            continue
+        if detail.get("is_deleted"):
+            continue
+        title_raw = normalize_title(str(detail.get("title") or ""))
+        if skip_existing and title_raw and normalize_title(title_raw) in existing_titles:
+            state["stories"][str(sid)] = {"skipped": "existing-title", "at": datetime.now(timezone.utc).isoformat()}
+            save_state(state_path, state)
+            continue
+        card_check, card_title, reason = build_community_card(platform, detail, xcfg, conf_root, "")
+        if reason:
+            bridge.log(f"{prefix}: item {sid} not ready ({reason})")
+            continue
+        author = ensure_author(client, state, detail, xcfg, state_path, exempt_gid, platform=platform)
+        if not author:
+            continue
+        avatar_url = str(author.get("avatar_url") or "")
+        card_content, card_title, reason = build_community_card(platform, detail, xcfg, conf_root, avatar_url)
+        if reason or not card_title:
+            bridge.log(f"{prefix}: item {sid} card build failed ({reason})")
+            continue
+        card_title = card_title[:80]
+        while len(card_title) < 3:
+            card_title += " x"
+        try:
+            token = str(author.get("token") or "")
+            if not token:
+                token = client.login_user(author["username"], author["password"])
+                author["token"] = token
+            try:
+                data = client.create_discussion(token, card_title, card_content, tag_ids)
+            except FlarumError as exc:
+                if exc.status == 401:
+                    token = client.login_user(author["username"], author["password"])
+                    author["token"] = token
+                    data = client.create_discussion(token, card_title, card_content, tag_ids)
+                else:
+                    raise
+            did = data.get("id")
+            if not did:
+                bridge.log(f"{prefix}: item {sid} create discussion returned no id")
+                continue
+            state["stories"][str(sid)] = {
+                "discussion_id": str(did),
+                "user_id": str(author.get("id")),
+                "title": card_title,
+                "imported_at": datetime.now(timezone.utc).isoformat(),
+            }
+            existing_titles.add(normalize_title(card_title))
+            save_state(state_path, state)
+            processed += 1
+            bridge.log(f"{prefix}: published item {sid} as discussion {did} under {author.get('username')} ({card_title})")
+            if delay > 0:
+                time.sleep(delay)
+        except Exception as exc:
+            bridge.log(f"{prefix}: item {sid} publish failed: {exc}")
+
+
+def sync_once(store: Any, cfg_key: str = "xhs_api") -> None:
+    conf_root, _ = store.snapshot()
+    xcfg = conf_root.get(cfg_key) or {}
+    if not isinstance(xcfg, dict) or not xcfg.get("enabled", False):
+        return
+    platform = str(xcfg.get("platform") or cfg_key.replace("_api", ""))
+    if platform == "xhs":
+        sync_xhs_once(store)
+    else:
+        sync_community_once(store, cfg_key)
+
+
+def sync_xhs_once(store: Any) -> None:
     conf_root, _ = store.snapshot()
     xcfg = conf_root.get("xhs_api") or {}
     if not isinstance(xcfg, dict) or not xcfg.get("enabled", False):
@@ -746,17 +1024,24 @@ def sync_once(store: Any) -> None:
 
 
 def run_loop(store: Any) -> None:
+    keys = ("xhs_api", "haijiao_api", "t66y_api")
     while True:
         try:
             conf, _ = store.snapshot()
-            xcfg = conf.get("xhs_api") or {}
-            if not isinstance(xcfg, dict) or not xcfg.get("enabled", False):
+            enabled = [k for k in keys if isinstance(conf.get(k), dict) and conf[k].get("enabled", False)]
+            if not enabled:
                 time.sleep(60)
                 continue
-            time.sleep(max(5, float(xcfg.get("initial_delay_seconds", 15))))
-            sync_once(store)
-            interval = max(30, float(xcfg.get("interval_seconds", 300)))
+            time.sleep(max(5, float(conf.get(enabled[0], {}).get("initial_delay_seconds", 15))))
+            interval = 300.0
+            for key in enabled:
+                cfg = conf.get(key) or {}
+                try:
+                    sync_once(store, key)
+                except Exception as exc:
+                    bridge.log(f"{key}: sync error: {exc}")
+                interval = max(30.0, float(cfg.get("interval_seconds", 300)))
+            time.sleep(interval)
         except Exception as exc:
-            bridge.log(f"xhs-api: loop error: {exc}")
-            interval = 60
-        time.sleep(interval)
+            bridge.log(f"api importer loop error: {exc}")
+            time.sleep(60)

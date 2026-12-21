@@ -33,6 +33,15 @@
     object-fit: cover;
     display: block;
 }
+.xhs-head .xhs-avatar-initial {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: #22d3ee;
+    color: #fff;
+    font-size: 16px;
+    font-weight: 500;
+}
 .xhs-author {
     font-size: 16px;
     font-weight: 500;
@@ -181,6 +190,47 @@
     gap: 16px;
 }
 .xhs-video + br, .xhs-title + br { display: none; }
+.xhs-external {
+    margin-top: 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border: 1px solid rgba(0, 0, 0, 0.1);
+    border-radius: 8px;
+    background: #f7f7f7;
+    padding: 8px 12px;
+    font-size: 14px;
+    color: rgba(51, 51, 51, 0.8);
+    text-decoration: none;
+}
+.xhs-external:hover { border-color: rgba(0, 0, 0, 0.25); }
+.xhs-card--haijiao .xhs-source,
+.xhs-card--t66y .xhs-source { color: #22d3ee; border-color: #22d3ee; }
+.xhs-card--haijiao .xhs-tag,
+.xhs-card--t66y .xhs-tag {
+    color: rgba(51, 51, 51, 0.7);
+    background: #f5f5f5;
+    border-color: transparent;
+    padding: 4px 10px;
+    font-size: 12px;
+    line-height: 1.2;
+}
+.xhs-card--t66y .xhs-likes,
+.xhs-card--haijiao .xhs-likes { color: rgba(51, 51, 51, 0.8); }
+.xhs-magnets { margin-top: 16px; }
+.xhs-magnets h3 { margin: 0 0 8px; font-size: 13px; font-weight: 500; color: #333; }
+.xhs-magnet-list { display: flex; flex-direction: column; gap: 6px; }
+.xhs-magnet {
+    background: #f7f7f7;
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    line-height: 1.6;
+    color: rgba(51, 51, 51, 0.8);
+    word-break: break-all;
+    white-space: pre-wrap;
+}
 .xhs-likes, .xhs-comments {
     display: inline-flex;
     align-items: center;

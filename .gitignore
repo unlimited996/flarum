@@ -9,3 +9,5 @@ core
 studio.json
 composer.lock
 
+__pycache__/
+*.pyc
