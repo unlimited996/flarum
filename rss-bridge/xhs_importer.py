@@ -426,12 +426,15 @@ def build_xhs_card(detail: dict[str, Any], videos: list[dict[str, Any]], conf: d
             images.append(url)
         elif mtype == "video":
             images.append(url)
-    if uploaded_videos and not has_image_media:
-        cover = bridge.stable_media_url(uploaded_videos[0].get("cover_url"), media_base)
-        if cover:
-            images.append(cover)
-    video_urls = [bridge.stable_media_url(v.get("object_url"), media_base) for v in uploaded_videos]
-    video_urls = [u for u in video_urls if u]
+    video_items: list[tuple[str, str]] = []
+    for v in uploaded_videos:
+        vurl = bridge.stable_media_url(v.get("object_url"), media_base)
+        if not vurl:
+            continue
+        poster = bridge.stable_media_url(v.get("cover_url"), media_base)
+        if poster and re.search(r"[\s\[\]]", poster):
+            poster = ""
+        video_items.append((vurl, poster))
 
     source_url = ""
     for ch in chapters:
@@ -461,8 +464,8 @@ def build_xhs_card(detail: dict[str, Any], videos: list[dict[str, Any]], conf: d
         lines.append(f"[xhs_body]{bbcode_text(body_text)}[/xhs_body]")
     if images:
         lines.append("[xhs_gallery]" + "".join(f"[xhs_img]{u}[/xhs_img]" for u in images) + "[/xhs_gallery]")
-    for vurl in video_urls:
-        lines.append(f"[xhs_video]{vurl}[/xhs_video]")
+    for vurl, poster in video_items:
+        lines.append(f"[xhs_video poster={poster}]{vurl}[/xhs_video]")
     if all_topics:
         lines.append("[xhs_tags]" + "".join(f"[xhs_tag]{bbcode_text(t)}[/xhs_tag]" for t in all_topics[:30]) + "[/xhs_tags]")
     likes = detail.get("like_count")
@@ -740,7 +743,13 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
                 vurl = bridge.stable_media_url(src_url, media_base)
             else:
                 return "", "", "video-not-uploaded"
-            body_parts.append(bb("video", vurl))
+            poster = ""
+            cover_raw = str(v.get("cover_url") or "").strip()
+            if cover_raw:
+                poster = bridge.stable_media_url(cover_raw, media_base)
+                if poster and re.search(r"[\s\[\]]", poster):
+                    poster = ""
+            body_parts.append(f"[{prefix}_video poster={poster}]{vurl}[/{prefix}_video]")
             video_count += 1
         elif btype == "external":
             ext_url = str(b.get("url") or "").strip()

@@ -51,6 +51,10 @@ RUN COMPOSER_ALLOW_SUPERUSER=1 composer require \
         "tapao/auto-ai-moderation:^2.1" \
         "gitzaai/cnsearch:^0.2" \
         "fof/redis:^2.1" \
+        "ernestdefoe/wardrobe:^1.1" \
+        "ernestdefoe/warren:^1.0" \
+        "ernestdefoe/skylight:^1.2" \
+        "ernestdefoe/hearth:^1.1" \
         --no-interaction \
         --no-progress \
         --prefer-dist \
@@ -75,7 +79,7 @@ COPY docker/apache-vhost.conf /etc/apache2/sites-available/000-default.conf
 COPY docker/entrypoint.sh /usr/local/bin/flarum-entrypoint
 COPY docker/extend.php /var/www/html/extend.php
 COPY docker/XhsFlarum.php /var/www/html/XhsFlarum.php
-COPY docker/platform-cards.less /var/www/html/platform-cards.less
+COPY docker/post-cards.less /var/www/html/post-cards.less
 
 RUN chmod +x /usr/local/bin/flarum-entrypoint \
     && printf 'ServerName localhost\n' > /etc/apache2/conf-enabled/servername.conf \

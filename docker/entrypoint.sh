@@ -342,14 +342,13 @@ else
     fi
     log "数据库迁移检查完成"
 
-    PREVIOUS_REV="$(cat "$STAMP_FILE" 2>/dev/null || true)"
-    if [ "$PREVIOUS_REV" != "$IMAGE_REV" ]; then
-        log "镜像版本变化（${PREVIOUS_REV:-无} -> ${IMAGE_REV}），发布扩展资源并重建缓存..."
-        run_php php flarum assets:publish || log "警告: assets:publish 失败，首次访问时会按需重建"
-        run_php php flarum cache:clear || log "警告: cache:clear 未完全成功，首次访问时会按需重建"
-        printf '%s' "$IMAGE_REV" > "$STAMP_FILE"
-        chown www-data:www-data "$STAMP_FILE"
-    fi
+    # 上游 SHA 不变但镜像模板/扩展可能已更新，且 storage/assets 是持久化卷，
+    # 每次启动都重新发布资源并清缓存，避免旧编译产物导致样式/BBCode/设置缓存过期。
+    log "发布扩展资源并重建缓存..."
+    run_php php flarum assets:publish || log "警告: assets:publish 失败，首次访问时会按需重建"
+    run_php php flarum cache:clear || log "警告: cache:clear 未完全成功，首次访问时会按需重建"
+    printf '%s' "$IMAGE_REV" > "$STAMP_FILE"
+    chown www-data:www-data "$STAMP_FILE"
 
     if [ -n "$MEILI_URL" ]; then
         configure_meilisearch

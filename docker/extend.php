@@ -23,56 +23,60 @@ use s9e\TextFormatter\Configurator;
 
 $flarumExtenders = [
     (new Extend\ServiceProvider())->register(\FlarumXhs\XhsServiceProvider::class),
-    (new Extend\Frontend('forum'))->css(__DIR__.'/platform-cards.less'),
+    (new Extend\Frontend('forum'))->css(__DIR__.'/post-cards.less'),
     (new Extend\Formatter())
         ->configure(function (Configurator $configurator) {
             $configurator->BBCodes->addCustom('[video]{URL}[/video]', '<video controls="" preload="metadata" src="{URL}"/>');
 
-            // 每个平台使用独立前缀的 BBCode 与 CSS 类名（xhs_* / haijiao_* / t66y_*），互不复用。
+            // BBCode 名称按平台独立（xhs_* / haijiao_* / t66y_*），但模板只输出语义结构，
+            // 统一使用 .post-card* 语义钩子 + data-platform；外观由主题 CSS 变量决定。
             $cardPlatforms = ['xhs', 'haijiao', 't66y'];
             $cardTokens = [
-                'head' => ['<header class="{class}">{TEXT}</header>', 'TEXT'],
-                'avatar' => ['<img class="{class}" src="{URL}" alt=""/>', 'URL'],
-                'author' => ['<span class="{class}">{TEXT}</span>', 'TEXT'],
-                'time' => ['<span class="{class}">{TEXT}</span>', 'TEXT'],
-                'source' => ['<a class="{class}" href="{URL}" target="_blank" rel="noopener noreferrer">查看原文</a>', 'URL'],
-                'title' => ['<h2 class="{class}">{TEXT}</h2>', 'TEXT'],
-                'body' => ['<div class="{class}">{TEXT}</div>', 'TEXT'],
-                'gallery' => ['<div class="{class}">{TEXT}</div>', 'TEXT'],
-                'img' => ['<img class="{class}" src="{URL}" alt=""/>', 'URL'],
-                'video' => ['<video class="{class}" controls="" preload="metadata" playsinline="" src="{URL}"/>', 'URL'],
-                'tags' => ['<div class="{class}">{TEXT}</div>', 'TEXT'],
-                'tag' => ['<span class="{class}">{TEXT}</span>', 'TEXT'],
-                'footer' => ['<footer class="{class}">{TEXT}</footer>', 'TEXT'],
+                'head' => ['<header class="post-card-header">{TEXT}</header>', 'TEXT'],
+                'avatar' => ['<img class="post-card-avatar" src="{URL}" alt=""/>', 'URL'],
+                'author' => ['<span class="post-card-author">{TEXT}</span>', 'TEXT'],
+                'time' => ['<time class="post-card-time">{TEXT}</time>', 'TEXT'],
+                'source' => ['<a class="post-card-source" href="{URL}" target="_blank" rel="noopener noreferrer">查看原文</a>', 'URL'],
+                'title' => ['<h2 class="post-card-title">{TEXT}</h2>', 'TEXT'],
+                'body' => ['<div class="post-card-body">{TEXT}</div>', 'TEXT'],
+                'gallery' => ['<div class="post-card-gallery">{TEXT}</div>', 'TEXT'],
+                'img' => ['<img class="post-card-image" src="{URL}" alt=""/>', 'URL'],
+                'tags' => ['<ul class="post-card-tags">{TEXT}</ul>', 'TEXT'],
+                'tag' => ['<li class="post-card-tag">{TEXT}</li>', 'TEXT'],
+                'footer' => ['<footer class="post-card-footer">{TEXT}</footer>', 'TEXT'],
             ];
 
             foreach ($cardPlatforms as $prefix) {
                 $configurator->BBCodes->addCustom(
                     "[{$prefix}]{TEXT}[/{$prefix}]",
-                    '<article class="'.$prefix.'-card">{TEXT}</article>'
+                    '<article class="post-card" data-platform="'.$prefix.'">{TEXT}</article>'
                 );
                 foreach ($cardTokens as $name => [$template, $contentType]) {
-                    $className = $prefix.'-'.str_replace('_', '-', $name);
                     $bbcode = '['.$prefix.'_'.$name.']{'.$contentType.'}[/'.$prefix.'_'.$name.']';
-                    $configurator->BBCodes->addCustom($bbcode, str_replace('{class}', $className, $template));
+                    $configurator->BBCodes->addCustom($bbcode, $template);
                 }
+                // 视频：poster 属性承载封面（未播放时显示），没有封面时写成 poster= 留空
+                $configurator->BBCodes->addCustom(
+                    "[{$prefix}_video poster={URL}]{URL2}[/{$prefix}_video]",
+                    '<video class="post-card-video" controls="" preload="metadata" playsinline="" src="{URL2}" poster="{URL}"/>'
+                );
             }
 
             // 平台专属元素
-            $configurator->BBCodes->addCustom('[xhs_likes]{TEXT}[/xhs_likes]', '<span class="xhs-likes">{TEXT}</span>');
-            $configurator->BBCodes->addCustom('[xhs_comments]{TEXT}[/xhs_comments]', '<span class="xhs-comments">{TEXT}</span>');
+            $configurator->BBCodes->addCustom('[xhs_likes]{TEXT}[/xhs_likes]', '<span class="post-card-likes">{TEXT}</span>');
+            $configurator->BBCodes->addCustom('[xhs_comments]{TEXT}[/xhs_comments]', '<span class="post-card-comments">{TEXT}</span>');
             foreach (['haijiao', 't66y'] as $prefix) {
                 $configurator->BBCodes->addCustom(
                     "[{$prefix}_initial]{TEXT}[/{$prefix}_initial]",
-                    '<span class="'.$prefix.'-avatar '.$prefix.'-avatar-initial">{TEXT}</span>'
+                    '<span class="post-card-avatar post-card-avatar--initial">{TEXT}</span>'
                 );
                 $configurator->BBCodes->addCustom(
                     "[{$prefix}_external]{URL}[/{$prefix}_external]",
-                    '<a class="'.$prefix.'-external" href="{URL}" target="_blank" rel="noopener noreferrer">外部内容 · 在外部网站打开</a>'
+                    '<a class="post-card-external" href="{URL}" target="_blank" rel="noopener noreferrer">外部内容 · 在外部网站打开</a>'
                 );
             }
-            $configurator->BBCodes->addCustom('[t66y_magnets]{TEXT}[/t66y_magnets]', '<section class="t66y-card t66y-magnets"><h3>磁力链接</h3><div class="t66y-magnet-list">{TEXT}</div></section>');
-            $configurator->BBCodes->addCustom('[t66y_magnet]{TEXT}[/t66y_magnet]', '<div class="t66y-magnet">{TEXT}</div>');
+            $configurator->BBCodes->addCustom('[t66y_magnets]{TEXT}[/t66y_magnets]', '<section class="post-card post-card-magnets"><h3>磁力链接</h3><ul class="post-card-magnet-list">{TEXT}</ul></section>');
+            $configurator->BBCodes->addCustom('[t66y_magnet]{TEXT}[/t66y_magnet]', '<li class="post-card-magnet">{TEXT}</li>');
         }),
 ];
 
