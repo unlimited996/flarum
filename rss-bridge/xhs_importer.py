@@ -10,6 +10,7 @@ State (authors/stories mapping) is kept in a JSON file on the cache volume.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import random
@@ -212,6 +213,88 @@ class FlarumClient:
                 pass
         return ids
 
+    def list_tags(self) -> list[dict[str, Any]]:
+        _, payload = self.request("GET", "/tags")
+        tags: list[dict[str, Any]] = []
+        for item in (payload or {}).get("data") or []:
+            attrs = (item or {}).get("attributes") or {}
+            parent_rel = (((item or {}).get("relationships") or {}).get("parent") or {}).get("data")
+            parent_id = None
+            if isinstance(parent_rel, dict) and parent_rel.get("id") is not None:
+                parent_id = str(parent_rel.get("id"))
+            tags.append({
+                "id": str(item.get("id")),
+                "name": str(attrs.get("name") or ""),
+                "slug": str(attrs.get("slug") or ""),
+                "parent_id": parent_id,
+                "is_child": bool(attrs.get("isChild")) or parent_id is not None,
+            })
+        return tags
+
+    def create_tag(self, token: str, name: str, slug: str, parent_id: int | str | None = None) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "type": "tags",
+            "attributes": {
+                "name": name,
+                "slug": slug,
+                "isPrimary": True,
+                "isHidden": False,
+            },
+        }
+        if parent_id is not None:
+            data["relationships"] = {
+                "parent": {"data": {"type": "tags", "id": str(parent_id)}}
+            }
+        body = {"data": data}
+        try:
+            _, payload = self.request("POST", "/tags", token=token, json_body=body)
+        except FlarumError as exc:
+            if exc.status == 401:
+                token = self.get_admin_token(force=True)
+                _, payload = self.request("POST", "/tags", token=token, json_body=body)
+            else:
+                raise
+        return (payload or {}).get("data") or {}
+
+    def list_discussion_index(self, include_titles: bool = True) -> tuple[set[str], set[str]]:
+        """Existing discussion titles and source URLs (from first post HTML)."""
+        titles: set[str] = set()
+        sources: set[str] = set()
+        source_re = re.compile(r'<a[^>]*class="[^"]*\bpost-source\b[^"]*"[^>]*href="([^"]+)"')
+        offset = 0
+        limit = 50
+        while offset < 5000:
+            q = urllib.parse.urlencode([
+                ("page[limit]", limit),
+                ("page[offset]", offset),
+                ("sort", "-createdAt"),
+                ("include", "firstPost"),
+            ])
+            _, payload = self.request("GET", "/discussions?" + q)
+            items = (payload or {}).get("data") or []
+            posts_html: dict[str, str] = {}
+            for inc in (payload or {}).get("included") or []:
+                if (inc or {}).get("type") == "posts":
+                    posts_html[str(inc.get("id"))] = str(
+                        ((inc.get("attributes") or {}).get("contentHtml") or "")
+                    )
+            for item in items:
+                attrs = (item or {}).get("attributes") or {}
+                if include_titles:
+                    title = attrs.get("title")
+                    if title:
+                        titles.add(normalize_title(title))
+                first_rel = (((item or {}).get("relationships") or {}).get("firstPost") or {}).get("data") or {}
+                pid = str(first_rel.get("id") or "") if isinstance(first_rel, dict) else ""
+                for m in source_re.finditer(posts_html.get(pid, "")):
+                    src = html.unescape(m.group(1)).strip()
+                    if src:
+                        sources.add(src)
+            if len(items) < limit:
+                break
+            offset += limit
+        return titles, sources
+
     def add_user_to_groups(self, token: str, user_id: int | str, group_ids: list[int]) -> None:
         q = urllib.parse.urlencode([("include", "groups")])
         _, payload = self.request("GET", f"/users/{user_id}?{q}", token=token)
@@ -343,10 +426,155 @@ def clean_nickname(name: Any) -> str:
     return s
 
 
-def apply_author_nickname(client: FlarumClient, state: dict[str, Any], rec: dict[str, Any], detail: dict[str, Any], state_path: Path) -> None:
+PLATFORM_PRIMARY_TAG_NAMES = {
+    "xhs": "小红书",
+    "haijiao": "海角社区",
+    "t66y": "草榴社区",
+}
+
+
+def source_author_name(detail: dict[str, Any], platform: str = "xhs") -> str:
+    """Author nickname shown on the forum: prefer the Chinese name column."""
+    candidates: list[Any] = [detail.get("author")]
+    if platform == "haijiao":
+        raw = detail.get("raw_json") if isinstance(detail.get("raw_json"), dict) else {}
+        user = raw.get("user") if isinstance(raw.get("user"), dict) else {}
+        candidates.append(user.get("nickname"))
+    for candidate in candidates:
+        name = clean_nickname(candidate)
+        if name:
+            return name
+    return ""
+
+
+class FlarumTagSync:
+    """Sync Flarum tags: ensure primary category exists, create missing child tags."""
+
+    def __init__(self, client: FlarumClient, platform: str, xcfg: dict[str, Any]):
+        self.client = client
+        self.platform = platform
+        self.xcfg = xcfg or {}
+        self.tags: list[dict[str, Any]] = []
+        self.slugs: set[str] = set()
+        self.failed_children: set[str] = set()
+        self.category_id: str | None = None
+        self.loaded = False
+
+    def load(self) -> None:
+        self.tags = self.client.list_tags()
+        self.slugs = {str(t.get("slug") or "") for t in self.tags if t.get("slug")}
+        self.loaded = True
+
+    def _unique_slug(self, name: str) -> str:
+        base = re.sub(r"[\s/\\]+", "-", name).strip("-") or "tag"
+        base = base[:80]
+        slug = base
+        if slug in self.slugs:
+            suffix = hashlib.sha1(name.encode("utf-8")).hexdigest()[:6]
+            slug = f"{base}-{suffix}"
+            i = 2
+            while slug in self.slugs:
+                slug = f"{base}-{suffix}{i}"
+                i += 1
+        self.slugs.add(slug)
+        return slug
+
+    def _register(self, created: dict[str, Any], parent_id: str | None) -> dict[str, Any]:
+        attrs = created.get("attributes") or {}
+        tag = {
+            "id": str(created.get("id") or ""),
+            "name": str(attrs.get("name") or ""),
+            "slug": str(attrs.get("slug") or ""),
+            "parent_id": parent_id,
+            "is_child": parent_id is not None,
+        }
+        if tag["id"]:
+            self.tags.append(tag)
+        if tag["slug"]:
+            self.slugs.add(tag["slug"])
+        return tag
+
+    def ensure_category(self) -> str:
+        if self.category_id:
+            return self.category_id
+        if not self.loaded:
+            self.load()
+        configured_name = clean_tag(
+            self.xcfg.get("flarum_tag_name") or PLATFORM_PRIMARY_TAG_NAMES.get(self.platform, "")
+        )
+        if configured_name:
+            for tag in self.tags:
+                if tag.get("name") == configured_name and not tag.get("parent_id"):
+                    self.category_id = str(tag["id"])
+                    return self.category_id
+            token = self.client.get_admin_token()
+            created = self.client.create_tag(token, configured_name, self._unique_slug(configured_name), None)
+            cid = str(created.get("id") or "")
+            if not cid:
+                raise RuntimeError(f"create tag {configured_name!r} returned no id")
+            self._register(created, None)
+            self.category_id = cid
+            bridge.log(f"tag-sync: created primary tag {configured_name} (id={cid})")
+            return cid
+
+        fallback_ids = [str(int(t)) for t in (self.xcfg.get("flarum_tag_ids") or []) if str(t).isdigit()]
+        if fallback_ids and any(str(t["id"]) == fallback_ids[0] for t in self.tags):
+            self.category_id = fallback_ids[0]
+            return self.category_id
+        roots = [t for t in self.tags if not t.get("parent_id")]
+        if roots:
+            self.category_id = str(roots[0]["id"])
+            return self.category_id
+        raise RuntimeError("no Flarum primary tag available")
+
+    def ensure_child(self, parent_id: str, raw_name: Any) -> str | None:
+        name = clean_tag(raw_name)
+        if not name:
+            return None
+        key = f"{parent_id}:{name}"
+        if key in self.failed_children:
+            return None
+        for tag in self.tags:
+            if tag.get("name") == name and str(tag.get("parent_id") or "") == str(parent_id):
+                return str(tag["id"])
+        try:
+            token = self.client.get_admin_token()
+            created = self.client.create_tag(token, name, self._unique_slug(name), parent_id)
+            cid = str(created.get("id") or "")
+            if not cid:
+                raise RuntimeError("create tag returned no id")
+            self._register(created, str(parent_id))
+            bridge.log(f"tag-sync: created child tag {name} (id={cid}, parent={parent_id})")
+            return cid
+        except Exception as exc:
+            self.failed_children.add(key)
+            bridge.log(f"tag-sync: create child tag {name!r} failed: {exc}")
+            return None
+
+    def discussion_tag_ids(self, detail: dict[str, Any]) -> list[int]:
+        try:
+            category_id = self.ensure_category()
+        except Exception as exc:
+            bridge.log(f"tag-sync: ensure category failed: {exc}")
+            fallback = [int(t) for t in (self.xcfg.get("flarum_tag_ids") or []) if str(t).isdigit()]
+            if fallback:
+                return fallback[:1]
+            raise
+        ids = [int(category_id)]
+        if self.platform == "haijiao":
+            for raw in detail.get("tags") or []:
+                cid = self.ensure_child(category_id, raw)
+                if cid:
+                    value = int(cid)
+                    if value not in ids:
+                        ids.append(value)
+        return ids
+
+
+def apply_author_nickname(client: FlarumClient, state: dict[str, Any], rec: dict[str, Any], detail: dict[str, Any], state_path: Path, platform: str = "xhs") -> None:
     if rec.get("nickname_set") or not rec.get("id"):
         return
-    nickname = clean_nickname(detail.get("author"))
+    nickname = source_author_name(detail, platform)
     if not nickname:
         return
     try:
@@ -472,6 +700,17 @@ def source_publish_iso(detail: dict[str, Any], platform: str) -> str:
     return ""
 
 
+def source_url_for(detail: dict[str, Any], platform: str, author_fallback: bool = True) -> str:
+    """Canonical source URL used for [source] markup and duplicate detection."""
+    if platform == "xhs":
+        for ch in detail.get("chapters") or []:
+            url = str((ch or {}).get("source_url") or "").strip()
+            if url:
+                return url
+        return str(detail.get("author_url") or "").strip() if author_fallback else ""
+    return str(detail.get("source_url") or "").strip()
+
+
 def build_xhs_card(detail: dict[str, Any], videos: list[dict[str, Any]], conf: dict[str, Any], platform: str, avatar_url: str = "") -> tuple[str, str]:
     media_base = str(conf.get("media_route_base_url") or bridge.DEFAULTS["media_route_base_url"]).rstrip("/")
     chapters = sorted(detail.get("chapters") or [], key=lambda c: (int(c.get("seq_no") or 0), int(c.get("id") or 0)))
@@ -535,13 +774,7 @@ def build_xhs_card(detail: dict[str, Any], videos: list[dict[str, Any]], conf: d
             poster = ""
         video_items.append((vurl, poster))
 
-    source_url = ""
-    for ch in chapters:
-        if ch.get("source_url"):
-            source_url = str(ch["source_url"]).strip()
-            break
-    if not source_url and detail.get("author_url"):
-        source_url = str(detail["author_url"]).strip()
+    source_url = source_url_for(detail, platform)
 
     parts: list[str] = []
     src_markup = source_markup(source_url)
@@ -573,10 +806,11 @@ def load_state(path: Path) -> dict[str, Any]:
                 if isinstance(data, dict):
                     data.setdefault("authors", {})
                     data.setdefault("stories", {})
+                    data.setdefault("sources", {})
                     return data
             except Exception as exc:
                 bridge.log(f"xhs-api: state load failed: {exc}")
-        return {"authors": {}, "stories": {}}
+        return {"authors": {}, "stories": {}, "sources": {}}
 
 
 def save_state(path: Path, state: dict[str, Any]) -> None:
@@ -658,7 +892,7 @@ def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str,
                 return None
         if not rec.get("avatar_url") and rec.get("id") and conf.get("upload_avatar", True) and detail.get("author_avatar"):
             upload_author_avatar(client, state, rec, detail, state_path)
-        apply_author_nickname(client, state, rec, detail, state_path)
+        apply_author_nickname(client, state, rec, detail, state_path, platform)
         if exempt_gid and not rec.get("exempt_group_added") and rec.get("id"):
             try:
                 seed_groups = [int(x) for x in (conf.get("default_user_group_ids") or [3])]
@@ -675,7 +909,7 @@ def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str,
     username = prefix + digest
     email = f"{username}@import.local"
     password = "".join(random.SystemRandom().choice(string.ascii_letters + string.digits) for _ in range(24))
-    nickname = clean_nickname(detail.get("author"))
+    nickname = source_author_name(detail, platform)
     try:
         nickname_applied = bool(nickname)
         try:
@@ -700,7 +934,7 @@ def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str,
             "avatar_url": "",
             "nickname": nickname if nickname_applied else "",
             "nickname_set": nickname_applied,
-            "source_name": bridge.clean_text(detail.get("author")),
+            "source_name": bridge.clean_text(detail.get("author")) or nickname,
         }
         if exempt_gid:
             seed_groups = [int(x) for x in (conf.get("default_user_group_ids") or [3])]
@@ -784,7 +1018,7 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
     video_map = {str(v.get("source_url") or ""): v for v in (detail.get("videos") or []) if isinstance(v, dict)}
 
     parts: list[str] = []
-    src_markup = source_markup(str(detail.get("source_url") or ""))
+    src_markup = source_markup(source_url_for(detail, platform))
     if src_markup:
         parts.append(src_markup)
     seen_videos: set[str] = set()
@@ -836,9 +1070,11 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
             seen_external.add(ext_url)
             parts.append(ext_url)
 
-    tag_markup = tags_markup(list(detail.get("tags") or []))
-    if tag_markup:
-        parts.append(tag_markup)
+    # haijiao 的话题标签已同步为 Flarum 子标签，帖子正文不再输出 BBCode [tags]
+    if platform != "haijiao":
+        tag_markup = tags_markup(list(detail.get("tags") or []))
+        if tag_markup:
+            parts.append(tag_markup)
 
     likes_m = likes_markup(detail.get("like_count"))
     if likes_m:
@@ -860,6 +1096,66 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
 
 
 
+def publish_discussion(
+    client: FlarumClient,
+    state: dict[str, Any],
+    state_path: Path,
+    xcfg: dict[str, Any],
+    author: dict[str, Any],
+    title: str,
+    content: str,
+    tag_ids: list[int],
+    created_iso: str,
+    prefix: str,
+    sid: Any,
+    source_url: str = "",
+    item_kind: str = "item",
+    existing_titles: set[str] | None = None,
+    existing_sources: set[str] | None = None,
+) -> str | None:
+    """Shared publish pipeline for XHS stories and community items."""
+    token = str(author.get("token") or "")
+    if not token:
+        token = client.login_user(author["username"], author["password"])
+        author["token"] = token
+    try:
+        data = client.create_discussion(token, title, content, tag_ids)
+    except FlarumError as exc:
+        if exc.status == 401:
+            token = client.login_user(author["username"], author["password"])
+            author["token"] = token
+            data = client.create_discussion(token, title, content, tag_ids)
+        else:
+            raise
+    did = data.get("id")
+    if not did:
+        bridge.log(f"{prefix}: {item_kind} {sid} create discussion returned no id")
+        return None
+    if created_iso:
+        try:
+            client.backdate_discussion(did, created_iso)
+        except Exception as exc:
+            bridge.log(f"{prefix}: backdate discussion {did} failed: {exc}")
+    record: dict[str, Any] = {
+        "discussion_id": str(did),
+        "user_id": str(author.get("id")),
+        "title": title,
+        "imported_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if source_url:
+        record["source_url"] = source_url
+    state["stories"][str(sid)] = record
+    if source_url:
+        state.setdefault("sources", {})[source_url] = str(did)
+    if existing_titles is not None:
+        existing_titles.add(normalize_title(title))
+    if existing_sources is not None and source_url:
+        existing_sources.add(source_url)
+    save_state(state_path, state)
+    bridge.log(f"{prefix}: published {item_kind} {sid} as discussion {did} under {author.get('username')} ({title})")
+    return str(did)
+
+
 def sync_community_once(store: Any, cfg_key: str) -> None:
     conf_root, _ = store.snapshot()
     xcfg = conf_root.get(cfg_key) or {}
@@ -875,14 +1171,17 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
     timeout = float(conf_root.get("http_timeout_seconds", bridge.DEFAULTS["http_timeout_seconds"]))
     max_items = max(1, int(xcfg.get("max_items_per_run", 10)))
     scan_limit = max(max_items, int(xcfg.get("scan_limit", 100)))
-    tag_ids = [int(t) for t in (xcfg.get("flarum_tag_ids") or []) if str(t).isdigit()]
-    if not tag_ids:
-        try:
-            tag_ids = client.list_tag_ids()[:1]
-        except Exception as exc:
-            bridge.log(f"{prefix}: cannot load tags: {exc}")
+    fallback_tag_ids = [int(t) for t in (xcfg.get("flarum_tag_ids") or []) if str(t).isdigit()]
+    tag_sync = FlarumTagSync(client, platform, xcfg)
+    try:
+        tag_sync.load()
+    except Exception as exc:
+        bridge.log(f"{prefix}: cannot load Flarum tags: {exc}")
+        tag_sync = None
+        if not fallback_tag_ids:
             return
     skip_existing = bool(xcfg.get("skip_existing_titles", True))
+    skip_existing_sources = bool(xcfg.get("skip_existing_sources", True))
     delay = float(xcfg.get("post_delay_seconds", 2.0))
     api_path = "haijiao/items" if platform == "haijiao" else "t66y/cdp/items"
 
@@ -893,12 +1192,15 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
         return
 
     existing_titles: set[str] = set()
-    if skip_existing:
+    existing_sources: set[str] = set()
+    if skip_existing or skip_existing_sources:
         try:
-            existing_titles = client.list_discussion_titles()
+            existing_titles, existing_sources = client.list_discussion_index(include_titles=skip_existing)
         except Exception as exc:
-            bridge.log(f"{prefix}: cannot load existing discussion titles, aborting this run: {exc}")
+            bridge.log(f"{prefix}: cannot load existing discussions, aborting this run: {exc}")
             return
+    known_sources = set(existing_sources)
+    known_sources.update(str(s) for s in (state.get("sources") or {}).keys() if s)
 
     list_items: list[dict[str, Any]] = []
     page = 1
@@ -936,6 +1238,15 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
             state["stories"][str(sid)] = {"skipped": "existing-title", "at": datetime.now(timezone.utc).isoformat()}
             save_state(state_path, state)
             continue
+        source_url = source_url_for(detail, platform, author_fallback=False)
+        if skip_existing_sources and source_url and source_url in known_sources:
+            state["stories"][str(sid)] = {
+                "skipped": "existing-source",
+                "source_url": source_url,
+                "at": datetime.now(timezone.utc).isoformat(),
+            }
+            save_state(state_path, state)
+            continue
         card_check, card_title, reason = build_community_card(platform, detail, xcfg, conf_root, "")
         if reason:
             bridge.log(f"{prefix}: item {sid} not ready ({reason})")
@@ -952,39 +1263,27 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
         while len(card_title) < 3:
             card_title += " x"
         try:
-            token = str(author.get("token") or "")
-            if not token:
-                token = client.login_user(author["username"], author["password"])
-                author["token"] = token
-            try:
-                data = client.create_discussion(token, card_title, card_content, tag_ids)
-            except FlarumError as exc:
-                if exc.status == 401:
-                    token = client.login_user(author["username"], author["password"])
-                    author["token"] = token
-                    data = client.create_discussion(token, card_title, card_content, tag_ids)
-                else:
-                    raise
-            did = data.get("id")
+            item_tag_ids = tag_sync.discussion_tag_ids(detail) if tag_sync else fallback_tag_ids
+        except Exception as exc:
+            bridge.log(f"{prefix}: item {sid} tag sync failed: {exc}")
+            item_tag_ids = fallback_tag_ids
+        if not item_tag_ids:
+            bridge.log(f"{prefix}: item {sid} has no Flarum tag")
+            continue
+        created_iso = source_publish_iso(detail, platform)
+        try:
+            did = publish_discussion(
+                client, state, state_path, xcfg, author, card_title, card_content,
+                item_tag_ids, created_iso, prefix, sid, source_url=source_url,
+                item_kind="item",
+                existing_titles=existing_titles if skip_existing else None,
+                existing_sources=existing_sources if skip_existing_sources else None,
+            )
             if not did:
-                bridge.log(f"{prefix}: item {sid} create discussion returned no id")
                 continue
-            created_iso = source_publish_iso(detail, platform)
-            if created_iso:
-                try:
-                    client.backdate_discussion(did, created_iso)
-                except Exception as exc:
-                    bridge.log(f"{prefix}: backdate discussion {did} failed: {exc}")
-            state["stories"][str(sid)] = {
-                "discussion_id": str(did),
-                "user_id": str(author.get("id")),
-                "title": card_title,
-                "imported_at": datetime.now(timezone.utc).isoformat(),
-            }
-            existing_titles.add(normalize_title(card_title))
-            save_state(state_path, state)
+            if source_url:
+                known_sources.add(source_url)
             processed += 1
-            bridge.log(f"{prefix}: published item {sid} as discussion {did} under {author.get('username')} ({card_title})")
             if delay > 0:
                 time.sleep(delay)
         except Exception as exc:
@@ -1020,14 +1319,17 @@ def sync_xhs_once(store: Any) -> None:
     workers = max(1, int(conf_root.get("max_workers", bridge.DEFAULTS["max_workers"])))
     max_items = max(1, int(xcfg.get("max_items_per_run", 20)))
     scan_limit = max(max_items, int(xcfg.get("scan_limit", 200)))
-    tag_ids = [int(t) for t in (xcfg.get("flarum_tag_ids") or []) if str(t).isdigit()]
-    if not tag_ids:
-        try:
-            tag_ids = client.list_tag_ids()[:1]
-        except Exception as exc:
-            bridge.log(f"xhs-api: cannot load tags: {exc}")
+    fallback_tag_ids = [int(t) for t in (xcfg.get("flarum_tag_ids") or []) if str(t).isdigit()]
+    tag_sync = FlarumTagSync(client, platform, xcfg)
+    try:
+        tag_sync.load()
+    except Exception as exc:
+        bridge.log(f"xhs-api: cannot load Flarum tags: {exc}")
+        tag_sync = None
+        if not fallback_tag_ids:
             return
     skip_existing = bool(xcfg.get("skip_existing_titles", True))
+    skip_existing_sources = bool(xcfg.get("skip_existing_sources", True))
     delay = float(xcfg.get("post_delay_seconds", 2.0))
 
     try:
@@ -1037,12 +1339,15 @@ def sync_xhs_once(store: Any) -> None:
         return
 
     existing_titles: set[str] = set()
-    if skip_existing:
+    existing_sources: set[str] = set()
+    if skip_existing or skip_existing_sources:
         try:
-            existing_titles = client.list_discussion_titles()
+            existing_titles, existing_sources = client.list_discussion_index(include_titles=skip_existing)
         except Exception as exc:
-            bridge.log(f"xhs-api: cannot load existing discussion titles, aborting this run: {exc}")
+            bridge.log(f"xhs-api: cannot load existing discussions, aborting this run: {exc}")
             return
+    known_sources = set(existing_sources)
+    known_sources.update(str(s) for s in (state.get("sources") or {}).keys() if s)
 
     list_items: list[dict[str, Any]] = []
     page = 1
@@ -1079,6 +1384,15 @@ def sync_xhs_once(store: Any) -> None:
             state["stories"][str(sid)] = {"skipped": "existing-title", "at": datetime.now(timezone.utc).isoformat()}
             save_state(state_path, state)
             continue
+        source_url = source_url_for(detail, platform, author_fallback=False)
+        if skip_existing_sources and source_url and source_url in known_sources:
+            state["stories"][str(sid)] = {
+                "skipped": "existing-source",
+                "source_url": source_url,
+                "at": datetime.now(timezone.utc).isoformat(),
+            }
+            save_state(state_path, state)
+            continue
         videos: list[dict[str, Any]] = []
         if bridge.story_has_video(detail):
             try:
@@ -1103,39 +1417,27 @@ def sync_xhs_once(store: Any) -> None:
         while len(card_title) < 3:
             card_title += " x"
         try:
-            token = str(author.get("token") or "")
-            if not token:
-                token = client.login_user(author["username"], author["password"])
-                author["token"] = token
-            try:
-                data = client.create_discussion(token, card_title, card_content, tag_ids)
-            except FlarumError as exc:
-                if exc.status == 401:
-                    token = client.login_user(author["username"], author["password"])
-                    author["token"] = token
-                    data = client.create_discussion(token, card_title, card_content, tag_ids)
-                else:
-                    raise
-            did = data.get("id")
+            item_tag_ids = tag_sync.discussion_tag_ids(detail) if tag_sync else fallback_tag_ids
+        except Exception as exc:
+            bridge.log(f"xhs-api: story {sid} tag sync failed: {exc}")
+            item_tag_ids = fallback_tag_ids
+        if not item_tag_ids:
+            bridge.log(f"xhs-api: story {sid} has no Flarum tag")
+            continue
+        created_iso = source_publish_iso(detail, platform)
+        try:
+            did = publish_discussion(
+                client, state, state_path, xcfg, author, card_title, card_content,
+                item_tag_ids, created_iso, "xhs-api", sid, source_url=source_url,
+                item_kind="story",
+                existing_titles=existing_titles if skip_existing else None,
+                existing_sources=existing_sources if skip_existing_sources else None,
+            )
             if not did:
-                bridge.log(f"xhs-api: story {sid} create discussion returned no id")
                 continue
-            created_iso = source_publish_iso(detail, platform)
-            if created_iso:
-                try:
-                    client.backdate_discussion(did, created_iso)
-                except Exception as exc:
-                    bridge.log(f"xhs-api: backdate discussion {did} failed: {exc}")
-            state["stories"][str(sid)] = {
-                "discussion_id": str(did),
-                "user_id": str(author.get("id")),
-                "title": card_title,
-                "imported_at": datetime.now(timezone.utc).isoformat(),
-            }
-            existing_titles.add(normalize_title(card_title))
-            save_state(state_path, state)
+            if source_url:
+                known_sources.add(source_url)
             processed += 1
-            bridge.log(f"xhs-api: published story {sid} as discussion {did} under {author.get('username')} ({card_title})")
             if delay > 0:
                 time.sleep(delay)
         except Exception as exc:
