@@ -150,20 +150,24 @@
     margin: 0;
     display: contents;
 }
-.xhs-gallery:has(.xhs-img:only-child),
-.haijiao-gallery:has(.haijiao-img:only-child),
-.t66y-gallery:has(.t66y-img:only-child) {
+/* 图片可能被 fancybox 等扩展包一层 <a>，按 <p> 的直接子元素计数才准确 */
+.xhs-gallery > p > a,
+.haijiao-gallery > p > a,
+.t66y-gallery > p > a { display: block; }
+.xhs-gallery:has(> p > :only-child),
+.haijiao-gallery:has(> p > :only-child),
+.t66y-gallery:has(> p > :only-child) {
     grid-template-columns: 1fr;
 }
-.xhs-gallery:has(.xhs-img:nth-child(2):last-child),
-.xhs-gallery:has(.xhs-img:nth-child(3):last-child),
-.xhs-gallery:has(.xhs-img:nth-child(4):last-child),
-.haijiao-gallery:has(.haijiao-img:nth-child(2):last-child),
-.haijiao-gallery:has(.haijiao-img:nth-child(3):last-child),
-.haijiao-gallery:has(.haijiao-img:nth-child(4):last-child),
-.t66y-gallery:has(.t66y-img:nth-child(2):last-child),
-.t66y-gallery:has(.t66y-img:nth-child(3):last-child),
-.t66y-gallery:has(.t66y-img:nth-child(4):last-child) {
+.xhs-gallery:has(> p > :nth-child(2):last-child),
+.xhs-gallery:has(> p > :nth-child(3):last-child),
+.xhs-gallery:has(> p > :nth-child(4):last-child),
+.haijiao-gallery:has(> p > :nth-child(2):last-child),
+.haijiao-gallery:has(> p > :nth-child(3):last-child),
+.haijiao-gallery:has(> p > :nth-child(4):last-child),
+.t66y-gallery:has(> p > :nth-child(2):last-child),
+.t66y-gallery:has(> p > :nth-child(3):last-child),
+.t66y-gallery:has(> p > :nth-child(4):last-child) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .xhs-gallery .xhs-img,
@@ -173,9 +177,9 @@
     display: block;
     border-radius: 8px;
 }
-.xhs-gallery:not(:has(.xhs-img:only-child)) .xhs-img,
-.haijiao-gallery:not(:has(.haijiao-img:only-child)) .haijiao-img,
-.t66y-gallery:not(:has(.t66y-img:only-child)) .t66y-img {
+.xhs-gallery:not(:has(> p > :only-child)) .xhs-img,
+.haijiao-gallery:not(:has(> p > :only-child)) .haijiao-img,
+.t66y-gallery:not(:has(> p > :only-child)) .t66y-img {
     aspect-ratio: 1 / 1;
     object-fit: cover;
 }
