@@ -399,10 +399,10 @@ def markdown_image(url: str) -> str:
 
 
 def video_markup(video_url: str, poster_url: str) -> str:
-    # flarum-xgplayer 的 [xgplayer] 是自闭合写法，不能带闭合标签
+    # [xplayer] 复用 xgplayer 扩展容器结构，但带空内容占位符：XML 文本内容为空，不会把原始标记带进列表摘要
     if poster_url:
-        return f"[xgplayer url={video_url} poster={poster_url}]"
-    return f"[xgplayer url={video_url}]"
+        return f"[xplayer url={video_url} poster={poster_url}][/xplayer]"
+    return f"[xplayer url={video_url}][/xplayer]"
 
 
 def source_markup(url: str) -> str:
@@ -421,7 +421,8 @@ def tags_markup(tags: list[Any]) -> str:
             cleaned.append(t)
     if not cleaned:
         return ""
-    return "[tags]" + "".join(f"[tag]{bbcode_text(t)}[/tag]" for t in cleaned[:30]) + "[/tags]"
+    # 标签文字放属性、内容留空，避免进入纯文本摘要
+    return "[tags]" + "".join(f"[tag name={bbcode_text(t)}][/tag]" for t in cleaned[:30]) + "[/tags]"
 
 
 def likes_markup(value: Any) -> str:
@@ -431,7 +432,7 @@ def likes_markup(value: Any) -> str:
         return ""
     if n <= 0:
         return ""
-    return f"[likes]{n}[/likes]"
+    return f"[likes count={n}][/likes]"
 
 
 def magnets_markup(magnets: list[Any]) -> str:
@@ -442,7 +443,8 @@ def magnets_markup(magnets: list[Any]) -> str:
             cleaned.append(m)
     if not cleaned:
         return ""
-    return "[magnets]" + "".join(f"[magnet]{bbcode_text(m)}[/magnet]" for m in cleaned) + "[/magnets]"
+    # 磁力链接放属性、内容留空，避免进入纯文本摘要
+    return "[magnets]" + "".join(f"[magnet url={bbcode_text(m)}][/magnet]" for m in cleaned) + "[/magnets]"
 
 
 def source_publish_iso(detail: dict[str, Any], platform: str) -> str:

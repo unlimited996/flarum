@@ -24,21 +24,38 @@ use s9e\TextFormatter\Configurator;
 $flarumExtenders = [
     (new Extend\ServiceProvider())->register(\FlarumXhs\XhsServiceProvider::class),
     (new Extend\Frontend('forum'))->css(__DIR__.'/post-extras.less'),
-    // 通用附加 BBCode：来源链接、底部标签、点赞标记、磁力链接。
-    // 图片使用 Flarum 自带 Markdown；视频由 flarum-xgplayer 扩展的 [xgplayer] 提供。
+    // 通用附加 BBCode：来源链接、视频、底部标签、点赞标记、磁力链接。
+    // 元数据值统一放在属性里、正文内容留空：s9e XML 文本内容为空，任何主题的列表/卡片摘要（取纯文本）
+    // 都不会带出原文链接、视频标记、标签文字或点赞数。图片使用 Flarum 自带 Markdown 语法。
     (new Extend\Formatter())
         ->configure(function (Configurator $configurator) {
-            // [source] 把 URL 放在属性里、正文保持空内容：s9e XML 的文本内容为空，
-            // 任何主题的列表/卡片摘要（取纯文本）都不会带出原文链接；仅详情页模板渲染“查看原文”按钮。
             $configurator->BBCodes->addCustom(
                 '[source url={URL}]{URL2}[/source]',
                 '<a class="post-source" href="{URL}" target="_blank" rel="noopener noreferrer">查看原文</a>'
             );
+            // 复用 flarum-xgplayer 的前端容器结构（.xgplayer-container[data-url][data-poster]）。
+            // 扩展自带的 [xgplayer] 定义没有内容占位符，原始标记会残留在 XML 文本中进入摘要；
+            // [xplayer] 带空内容占位符，XML 文本内容为空，仅属性保留 url/poster。
+            $configurator->BBCodes->addCustom(
+                '[xplayer url={URL} poster={URL?}]{TEXT2?}[/xplayer]',
+                '<div class="xgplayer-container" data-url="{@url}">'
+                . '<xsl:if test="@poster"><xsl:attribute name="data-poster"><xsl:value-of select="@poster"/></xsl:attribute></xsl:if>'
+                . '</div>'
+            );
             $configurator->BBCodes->addCustom('[tags]{TEXT}[/tags]', '<ul class="post-tags">{TEXT}</ul>');
-            $configurator->BBCodes->addCustom('[tag]{TEXT}[/tag]', '<li class="post-tag">{TEXT}</li>');
-            $configurator->BBCodes->addCustom('[likes]{TEXT}[/likes]', '<span class="post-likes"><i class="icon far fa-thumbs-up" aria-hidden="true"></i><span>{TEXT}</span></span>');
+            $configurator->BBCodes->addCustom(
+                '[tag name={TEXT}]{TEXT2?}[/tag]',
+                '<li class="post-tag">{@name}</li>'
+            );
+            $configurator->BBCodes->addCustom(
+                '[likes count={TEXT}]{TEXT2?}[/likes]',
+                '<span class="post-likes"><i class="icon far fa-thumbs-up" aria-hidden="true"></i><span>{@count}</span></span>'
+            );
             $configurator->BBCodes->addCustom('[magnets]{TEXT}[/magnets]', '<section class="post-magnets"><h3>磁力链接</h3><ul class="post-magnets-list">{TEXT}</ul></section>');
-            $configurator->BBCodes->addCustom('[magnet]{TEXT}[/magnet]', '<li class="post-magnet">{TEXT}</li>');
+            $configurator->BBCodes->addCustom(
+                '[magnet url={TEXT}]{TEXT2?}[/magnet]',
+                '<li class="post-magnet">{@url}</li>'
+            );
         }),
     (new Extend\Routes('api'))
         ->post('/xhs/backdate', 'xhs.backdate', \FlarumXhs\BackdateDiscussionController::class),
