@@ -67,6 +67,7 @@ RUN COMPOSER_ALLOW_SUPERUSER=1 composer require \
         "ramon/avocado:^2.2" \
         "yannisme/melon:^0.1" \
         "el-choco/kobalt:^0.1.0-beta.4" \
+        "yannisme/oxotheme:2.x-dev" \
         "chao2hang/flarum-xgplayer:dev-main" \
         --no-interaction \
         --no-progress \
