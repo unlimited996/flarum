@@ -23,61 +23,29 @@ use s9e\TextFormatter\Configurator;
 
 $flarumExtenders = [
     (new Extend\ServiceProvider())->register(\FlarumXhs\XhsServiceProvider::class),
-    (new Extend\Frontend('forum'))->css(__DIR__.'/post-cards.less'),
+    (new Extend\Frontend('forum'))->css(__DIR__.'/post-extras.less'),
+    // 仅保留通用的媒体/附加信息 BBCode：视频（带封面）、右上角原文链接、底部标签、磁力链接。
+    // 图片使用 Flarum 自带 Markdown 语法 ![](url)，不定义任何平台专属卡片 BBCode。
     (new Extend\Formatter())
         ->configure(function (Configurator $configurator) {
-            $configurator->BBCodes->addCustom('[video]{URL}[/video]', '<video controls="" preload="metadata" src="{URL}"/>');
-
-            // BBCode 名称按平台独立（xhs_* / haijiao_* / t66y_*），但模板只输出语义结构，
-            // 统一使用 .post-card* 语义钩子 + data-platform；外观由主题 CSS 变量决定。
-            $cardPlatforms = ['xhs', 'haijiao', 't66y'];
-            $cardTokens = [
-                'head' => ['<header class="post-card-header">{TEXT}</header>', 'TEXT'],
-                'avatar' => ['<img class="post-card-avatar" src="{URL}" alt=""/>', 'URL'],
-                'author' => ['<span class="post-card-author">{TEXT}</span>', 'TEXT'],
-                'time' => ['<time class="post-card-time">{TEXT}</time>', 'TEXT'],
-                'source' => ['<a class="post-card-source" href="{URL}" target="_blank" rel="noopener noreferrer">查看原文</a>', 'URL'],
-                'title' => ['<h2 class="post-card-title">{TEXT}</h2>', 'TEXT'],
-                'body' => ['<div class="post-card-body">{TEXT}</div>', 'TEXT'],
-                'gallery' => ['<div class="post-card-gallery">{TEXT}</div>', 'TEXT'],
-                'img' => ['<img class="post-card-image" src="{URL}" alt=""/>', 'URL'],
-                'tags' => ['<ul class="post-card-tags">{TEXT}</ul>', 'TEXT'],
-                'tag' => ['<li class="post-card-tag">{TEXT}</li>', 'TEXT'],
-                'footer' => ['<footer class="post-card-footer">{TEXT}</footer>', 'TEXT'],
-            ];
-
-            foreach ($cardPlatforms as $prefix) {
-                $configurator->BBCodes->addCustom(
-                    "[{$prefix}]{TEXT}[/{$prefix}]",
-                    '<article class="post-card" data-platform="'.$prefix.'">{TEXT}</article>'
-                );
-                foreach ($cardTokens as $name => [$template, $contentType]) {
-                    $bbcode = '['.$prefix.'_'.$name.']{'.$contentType.'}[/'.$prefix.'_'.$name.']';
-                    $configurator->BBCodes->addCustom($bbcode, $template);
-                }
-                // 视频：poster 属性承载封面（未播放时显示），没有封面时写成 poster= 留空
-                $configurator->BBCodes->addCustom(
-                    "[{$prefix}_video poster={URL}]{URL2}[/{$prefix}_video]",
-                    '<video class="post-card-video" controls="" preload="metadata" playsinline="" src="{URL2}" poster="{URL}"/>'
-                );
-            }
-
-            // 平台专属元素
-            $configurator->BBCodes->addCustom('[xhs_likes]{TEXT}[/xhs_likes]', '<span class="post-card-likes">{TEXT}</span>');
-            $configurator->BBCodes->addCustom('[xhs_comments]{TEXT}[/xhs_comments]', '<span class="post-card-comments">{TEXT}</span>');
-            foreach (['haijiao', 't66y'] as $prefix) {
-                $configurator->BBCodes->addCustom(
-                    "[{$prefix}_initial]{TEXT}[/{$prefix}_initial]",
-                    '<span class="post-card-avatar post-card-avatar--initial">{TEXT}</span>'
-                );
-                $configurator->BBCodes->addCustom(
-                    "[{$prefix}_external]{URL}[/{$prefix}_external]",
-                    '<a class="post-card-external" href="{URL}" target="_blank" rel="noopener noreferrer">外部内容 · 在外部网站打开</a>'
-                );
-            }
-            $configurator->BBCodes->addCustom('[t66y_magnets]{TEXT}[/t66y_magnets]', '<section class="post-card post-card-magnets"><h3>磁力链接</h3><ul class="post-card-magnet-list">{TEXT}</ul></section>');
-            $configurator->BBCodes->addCustom('[t66y_magnet]{TEXT}[/t66y_magnet]', '<li class="post-card-magnet">{TEXT}</li>');
+            $configurator->BBCodes->addCustom(
+                '[video poster={URL}]{URL2}[/video]',
+                '<video controls="" preload="metadata" playsinline="" src="{URL2}" poster="{URL}"/>'
+            );
+            // [source] 把 URL 放在属性里、正文保持空内容：s9e XML 的文本内容为空，
+            // 任何主题的列表/卡片摘要（取纯文本）都不会带出原文链接；仅详情页模板渲染“查看原文”按钮。
+            $configurator->BBCodes->addCustom(
+                '[source url={URL}]{URL2}[/source]',
+                '<a class="post-source" href="{URL}" target="_blank" rel="noopener noreferrer">查看原文</a>'
+            );
+            $configurator->BBCodes->addCustom('[tags]{TEXT}[/tags]', '<ul class="post-tags">{TEXT}</ul>');
+            $configurator->BBCodes->addCustom('[tag]{TEXT}[/tag]', '<li class="post-tag">{TEXT}</li>');
+            $configurator->BBCodes->addCustom('[likes]{TEXT}[/likes]', '<span class="post-likes"><i class="icon far fa-thumbs-up" aria-hidden="true"></i><span>{TEXT}</span></span>');
+            $configurator->BBCodes->addCustom('[magnets]{TEXT}[/magnets]', '<section class="post-magnets"><h3>磁力链接</h3><ul class="post-magnets-list">{TEXT}</ul></section>');
+            $configurator->BBCodes->addCustom('[magnet]{TEXT}[/magnet]', '<li class="post-magnet">{TEXT}</li>');
         }),
+    (new Extend\Routes('api'))
+        ->post('/xhs/backdate', 'xhs.backdate', \FlarumXhs\BackdateDiscussionController::class),
 ];
 
 $flarumRedisEnv = static function (string $names, ?string $default = null): ?string {

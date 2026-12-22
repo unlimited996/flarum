@@ -248,6 +248,18 @@ class FlarumClient:
                 raise
         return (payload or {}).get("data") or {}
 
+    def backdate_discussion(self, discussion_id: int | str, created_at: str) -> None:
+        token = self.get_admin_token()
+        body = {"discussionId": int(discussion_id), "createdAt": created_at}
+        try:
+            self.request("POST", "/xhs/backdate", token=token, json_body=body)
+        except FlarumError as exc:
+            if exc.status == 401:
+                token = self.get_admin_token(force=True)
+                self.request("POST", "/xhs/backdate", token=token, json_body=body)
+            else:
+                raise
+
     def create_discussion(self, token: str, title: str, content: str, tag_ids: list[int]) -> dict[str, Any]:
         data: dict[str, Any] = {
             "type": "discussions",
@@ -381,21 +393,94 @@ def author_key(detail: dict[str, Any], platform: str = "xhs") -> str:
     return f"{platform}:name:{name}"
 
 
-def build_xhs_card(detail: dict[str, Any], videos: list[dict[str, Any]], conf: dict[str, Any], platform: str, avatar_url: str) -> tuple[str, str]:
-    media_base = str(conf.get("media_route_base_url") or bridge.DEFAULTS["media_route_base_url"])
+
+def markdown_image(url: str) -> str:
+    return f"![]({url})"
+
+
+def video_markup(video_url: str, poster_url: str) -> str:
+    return f"[video poster={poster_url}]{video_url}[/video]"
+
+
+def source_markup(url: str) -> str:
+    url = str(url or "").strip()
+    if not url or re.search(r"[\s\[\]]", url):
+        return ""
+    # URL 放属性、内容留空：帖子 XML 文本内容不含 URL，列表/卡片摘要（纯文本）不会出现原文链接
+    return f"[source url={url}][/source]"
+
+
+def tags_markup(tags: list[Any]) -> str:
+    cleaned: list[str] = []
+    for raw in tags or []:
+        t = clean_tag(raw)
+        if t and t not in cleaned:
+            cleaned.append(t)
+    if not cleaned:
+        return ""
+    return "[tags]" + "".join(f"[tag]{bbcode_text(t)}[/tag]" for t in cleaned[:30]) + "[/tags]"
+
+
+def likes_markup(value: Any) -> str:
+    try:
+        n = int(float(value or 0))
+    except Exception:
+        return ""
+    if n <= 0:
+        return ""
+    return f"[likes]{n}[/likes]"
+
+
+def magnets_markup(magnets: list[Any]) -> str:
+    cleaned: list[str] = []
+    for raw in magnets or []:
+        m = clean_text(raw)
+        if m and m not in cleaned:
+            cleaned.append(m)
+    if not cleaned:
+        return ""
+    return "[magnets]" + "".join(f"[magnet]{bbcode_text(m)}[/magnet]" for m in cleaned) + "[/magnets]"
+
+
+def source_publish_iso(detail: dict[str, Any], platform: str) -> str:
+    """Source publish time as an ISO-8601 UTC timestamp ("" if unknown)."""
+    try:
+        if platform == "xhs":
+            num = float(detail.get("publish_ts") or 0)
+            if num > 1e12:
+                num /= 1000.0
+            if num > 0:
+                return datetime.fromtimestamp(num, tz=timezone.utc).isoformat()
+        raw = detail.get("published_at")
+        if raw:
+            dt = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+            return dt.astimezone(timezone.utc).isoformat()
+        num = float(detail.get("published_ts") or 0)
+        if num > 1e12:
+            num /= 1000.0
+        if num > 0:
+            return datetime.fromtimestamp(num, tz=timezone(timedelta(hours=8))).astimezone(timezone.utc).isoformat()
+    except Exception:
+        pass
+    return ""
+
+
+def build_xhs_card(detail: dict[str, Any], videos: list[dict[str, Any]], conf: dict[str, Any], platform: str, avatar_url: str = "") -> tuple[str, str]:
+    media_base = str(conf.get("media_route_base_url") or bridge.DEFAULTS["media_route_base_url"]).rstrip("/")
     chapters = sorted(detail.get("chapters") or [], key=lambda c: (int(c.get("seq_no") or 0), int(c.get("id") or 0)))
+
+    raw_title = str(detail.get("title") or "")
+    clean_title, topics = strip_topics(raw_title)
     all_topics: list[str] = []
-    seen_topics: set[str] = set()
 
     def add_topics(items: list[str]) -> None:
         for item in items:
             name = clean_tag(item)
-            if name and name not in seen_topics:
-                seen_topics.add(name)
+            if name and name not in all_topics:
                 all_topics.append(name)
 
-    raw_title = str(detail.get("title") or "")
-    clean_title, topics = strip_topics(raw_title)
     add_topics(topics)
 
     content_parts: list[str] = []
@@ -407,31 +492,40 @@ def build_xhs_card(detail: dict[str, Any], videos: list[dict[str, Any]], conf: d
         part = "\n".join(p for p in (ch_title, ch_content) if p).strip()
         if part:
             content_parts.append(part)
-    body_text = "\n\n".join(content_parts)
+    body_text = "\n\n".join(content_parts).strip()
     for t in detail.get("tags") or []:
         add_topics([t])
 
     uploaded_videos = [v for v in videos if v.get("status") == "uploaded" and v.get("object_url")]
     images: list[str] = []
-    has_image_media = False
+    video_fallback_images: list[str] = []
+    seen_images: set[str] = set()
     for m in sorted(detail.get("media") or [], key=lambda m: (int(m.get("sort_order") or 0), int(m.get("id") or 0))):
         mtype = (m.get("type") or "").lower()
         if mtype == "video" and uploaded_videos:
             continue
         url = bridge.stable_media_url(m.get("backup_url"), media_base)
-        if not url:
+        if not url or url in seen_images:
             continue
         if mtype in ("image", "photo"):
-            has_image_media = True
+            seen_images.add(url)
             images.append(url)
         elif mtype == "video":
-            images.append(url)
+            seen_images.add(url)
+            video_fallback_images.append(url)
+    # XHS 视频帖的 image_list 首图就是视频封面：用作 poster，不再单独放进图集
+    media_cover = ""
+    if uploaded_videos and images:
+        media_cover = images.pop(0)
+    elif not uploaded_videos:
+        images.extend(video_fallback_images)
+
     video_items: list[tuple[str, str]] = []
-    for v in uploaded_videos:
+    for idx, v in enumerate(uploaded_videos):
         vurl = bridge.stable_media_url(v.get("object_url"), media_base)
         if not vurl:
             continue
-        poster = bridge.stable_media_url(v.get("cover_url"), media_base)
+        poster = media_cover if (idx == 0 and media_cover) else bridge.stable_media_url(v.get("cover_url"), media_base)
         if poster and re.search(r"[\s\[\]]", poster):
             poster = ""
         video_items.append((vurl, poster))
@@ -444,41 +538,26 @@ def build_xhs_card(detail: dict[str, Any], videos: list[dict[str, Any]], conf: d
     if not source_url and detail.get("author_url"):
         source_url = str(detail["author_url"]).strip()
 
-    title = bbcode_text(clean_title or raw_title)[:80]
-    author = bbcode_text(detail.get("author") or "")
-    time_str = format_source_time(detail.get("publish_ts"))
-
-    lines: list[str] = ["[xhs]", "[xhs_head]"]
-    if avatar_url and not re.search(r"[\[\]\s]", avatar_url):
-        lines.append(f"[xhs_avatar]{avatar_url}[/xhs_avatar]")
-    if author:
-        lines.append(f"[xhs_author]{author}[/xhs_author]")
-    if time_str:
-        lines.append(f"[xhs_time]{time_str}[/xhs_time]")
-    if source_url:
-        lines.append(f"[xhs_source]{source_url}[/xhs_source]")
-    lines.append("[/xhs_head]")
-    if title:
-        lines.append(f"[xhs_title]{title}[/xhs_title]")
+    parts: list[str] = []
+    src_markup = source_markup(source_url)
+    if src_markup:
+        parts.append(src_markup)
     if body_text:
-        lines.append(f"[xhs_body]{bbcode_text(body_text)}[/xhs_body]")
-    if images:
-        lines.append("[xhs_gallery]" + "".join(f"[xhs_img]{u}[/xhs_img]" for u in images) + "[/xhs_gallery]")
+        parts.append(bbcode_text(body_text))
+    for u in images:
+        parts.append(markdown_image(u))
     for vurl, poster in video_items:
-        lines.append(f"[xhs_video poster={poster}]{vurl}[/xhs_video]")
-    if all_topics:
-        lines.append("[xhs_tags]" + "".join(f"[xhs_tag]{bbcode_text(t)}[/xhs_tag]" for t in all_topics[:30]) + "[/xhs_tags]")
-    likes = detail.get("like_count")
-    comments = detail.get("comment_count")
-    footer_parts = []
-    if likes is not None:
-        footer_parts.append(f"[xhs_likes]点赞 {int(likes or 0)}[/xhs_likes]")
-    if comments is not None:
-        footer_parts.append(f"[xhs_comments]评论 {int(comments or 0)}[/xhs_comments]")
-    if footer_parts:
-        lines.append("[xhs_footer]" + "".join(footer_parts) + "[/xhs_footer]")
-    lines.append("[/xhs]")
-    return "".join(lines), title
+        parts.append(video_markup(vurl, poster))
+    tag_markup = tags_markup(all_topics)
+    if tag_markup:
+        parts.append(tag_markup)
+    likes_m = likes_markup(detail.get("like_count"))
+    if likes_m:
+        parts.append(likes_m)
+
+    title = bbcode_text(clean_title or raw_title)[:80]
+    return "\n\n".join(parts), title
+
 
 
 def load_state(path: Path) -> dict[str, Any]:
@@ -699,14 +778,10 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
     require_video_backup = bool(xcfg.get("require_video_backup", True))
     video_map = {str(v.get("source_url") or ""): v for v in (detail.get("videos") or []) if isinstance(v, dict)}
 
-    prefix = "haijiao" if platform == "haijiao" else "t66y"
-
-    def bb(name: str, inner: str) -> str:
-        return f"[{prefix}_{name}]{inner}[/{prefix}_{name}]"
-
-    body_parts: list[str] = []
-    image_count = 0
-    video_count = 0
+    parts: list[str] = []
+    src_markup = source_markup(str(detail.get("source_url") or ""))
+    if src_markup:
+        parts.append(src_markup)
     seen_videos: set[str] = set()
     seen_external: set[str] = set()
     for b in blocks:
@@ -714,7 +789,7 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
         if btype == "text":
             text = clean_text(b.get("text"))
             if text:
-                body_parts.append(bb("body", bbcode_text(text)))
+                parts.append(bbcode_text(text))
         elif btype == "images":
             urls = [str(u).strip() for u in (b.get("urls") or []) if str(u or "").strip()]
             rendered: list[str] = []
@@ -724,9 +799,8 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
                 url = bridge.stable_media_url(raw_url, media_base)
                 if url:
                     rendered.append(url)
-            if rendered:
-                image_count += len(rendered)
-                body_parts.append(bb("gallery", "".join(bb("img", u) for u in rendered)))
+            for u in rendered:
+                parts.append(markdown_image(u))
         elif btype == "video":
             src_url = str(b.get("url") or "").strip()
             if not src_url or src_url in seen_videos:
@@ -749,71 +823,36 @@ def build_community_card(platform: str, detail: dict[str, Any], xcfg: dict[str, 
                 poster = bridge.stable_media_url(cover_raw, media_base)
                 if poster and re.search(r"[\s\[\]]", poster):
                     poster = ""
-            body_parts.append(f"[{prefix}_video poster={poster}]{vurl}[/{prefix}_video]")
-            video_count += 1
+            parts.append(video_markup(vurl, poster))
         elif btype == "external":
             ext_url = str(b.get("url") or "").strip()
             if not ext_url or ext_url in seen_external:
                 continue
             seen_external.add(ext_url)
-            body_parts.append(bb("external", ext_url))
+            parts.append(ext_url)
 
-    if not body_parts:
-        return "", "", "empty-content"
+    tag_markup = tags_markup(list(detail.get("tags") or []))
+    if tag_markup:
+        parts.append(tag_markup)
 
-    author = clean_text(detail.get("author")) or "?"
-    initial = author[:1].upper() if author else "?"
-    time_str = format_pub_time(detail.get("published_at"), detail.get("published_ts"))
-    if platform == "haijiao":
-        node = clean_text(detail.get("node_name"))
-    else:
-        node = clean_text(detail.get("cate_name")) or clean_text(detail.get("category_name"))
-    meta_line = " · ".join(x for x in (time_str, node) if x)
-    source_url = str(detail.get("source_url") or "").strip()
-
-    lines: list[str] = [f"[{prefix}]"]
-    head_parts: list[str] = []
-    if avatar_url and not re.search(r"[\[\]\s]", avatar_url):
-        head_parts.append(bb("avatar", avatar_url))
-    else:
-        head_parts.append(bb("initial", bbcode_text(initial)))
-    head_parts.append(bb("author", bbcode_text(author)))
-    if meta_line:
-        head_parts.append(bb("time", bbcode_text(meta_line)))
-    if source_url:
-        head_parts.append(bb("source", source_url))
-    lines.append(bb("head", "".join(head_parts)))
-
-    title = bbcode_text(clean_text(detail.get("title")))[:80]
-    if title:
-        lines.append(bb("title", title))
-    lines.extend(body_parts)
-
-    tags: list[str] = []
-    for t in detail.get("tags") or []:
-        s = clean_tag(t)
-        if s and s not in tags:
-            tags.append(s)
-    if tags:
-        lines.append(bb("tags", "".join(bb("tag", bbcode_text(t)) for t in tags[:30])))
-
-    reply_n = int(detail.get("reply_count") or 0)
-    like_n = int(detail.get("like_count") or 0)
-    img_n = len([u for u in (detail.get("image_urls") or []) if u]) or image_count
-    vid_n = len([u for u in (detail.get("video_urls") or []) if u]) or video_count
-    footer = f"回复 {reply_n} · 赞 {like_n} · 图片 {img_n} · 视频 {vid_n}"
-    lines.append(bb("footer", footer))
-    lines.append(f"[/{prefix}]")
+    likes_m = likes_markup(detail.get("like_count"))
+    if likes_m:
+        parts.append(likes_m)
 
     if platform == "t66y":
         raw_meta = detail.get("raw_json") if isinstance(detail.get("raw_json"), dict) else {}
-        magnets = [clean_text(m) for m in (raw_meta.get("magnet_links") or []) if clean_text(m)]
-        if magnets:
-            lines.append(bb("magnets", "".join(bb("magnet", m) for m in magnets)))
+        magnet_markup = magnets_markup(list(raw_meta.get("magnet_links") or []))
+        if magnet_markup:
+            parts.append(magnet_markup)
 
+    if not parts:
+        return "", "", "empty-content"
+
+    title = bbcode_text(clean_text(detail.get("title")))[:80]
     if not title:
         title = bridge.truncate_title(clean_text(detail.get("title")) or f"{platform} 帖子")
-    return "".join(lines), title, ""
+    return "\n\n".join(parts), title, ""
+
 
 
 def sync_community_once(store: Any, cfg_key: str) -> None:
@@ -925,6 +964,12 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
             if not did:
                 bridge.log(f"{prefix}: item {sid} create discussion returned no id")
                 continue
+            created_iso = source_publish_iso(detail, platform)
+            if created_iso:
+                try:
+                    client.backdate_discussion(did, created_iso)
+                except Exception as exc:
+                    bridge.log(f"{prefix}: backdate discussion {did} failed: {exc}")
             state["stories"][str(sid)] = {
                 "discussion_id": str(did),
                 "user_id": str(author.get("id")),
@@ -1070,6 +1115,12 @@ def sync_xhs_once(store: Any) -> None:
             if not did:
                 bridge.log(f"xhs-api: story {sid} create discussion returned no id")
                 continue
+            created_iso = source_publish_iso(detail, platform)
+            if created_iso:
+                try:
+                    client.backdate_discussion(did, created_iso)
+                except Exception as exc:
+                    bridge.log(f"xhs-api: backdate discussion {did} failed: {exc}")
             state["stories"][str(sid)] = {
                 "discussion_id": str(did),
                 "user_id": str(author.get("id")),
