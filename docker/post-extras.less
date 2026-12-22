@@ -49,6 +49,16 @@
 }
 .Post-body .post-likes .icon { font-size: 14px; }
 
+/* flarum-xgplayer 视频：让封面铺满播放器（默认 background-size: 100% auto 会露出上下视频首帧） */
+.Post-body .xgplayer-container {
+    margin: 12px 0 0;
+    border-radius: var(--border-radius, 8px);
+}
+.Post-body .xgplayer-container .xgplayer-poster {
+    background-size: cover;
+    background-position: center;
+}
+
 .Post-body .post-magnets {
     margin: 16px 0 0;
     padding: 12px;

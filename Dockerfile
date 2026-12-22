@@ -37,6 +37,16 @@ WORKDIR /var/www/html
 
 COPY composer.json composer.json
 
+# 卸载不需要的 Flarum 默认扩展与 Warren 主题；为 flarum-xgplayer 添加 GitHub VCS 源（Packagist 无发行版）
+RUN COMPOSER_ALLOW_SUPERUSER=1 composer remove --no-update --no-interaction \
+        flarum/audit \
+        flarum/deck \
+        flarum/gdpr \
+        flarum/messages \
+        flarum/realtime \
+        ernestdefoe/warren \
+    && COMPOSER_ALLOW_SUPERUSER=1 composer config repositories.xgplayer vcs https://github.com/chao2hang/flarum-xgplayer
+
 RUN COMPOSER_ALLOW_SUPERUSER=1 composer require \
         "flarum-lang/chinese-simplified:^2.0" \
         "flectar/flarum-fancybox:^3.0" \
@@ -52,9 +62,12 @@ RUN COMPOSER_ALLOW_SUPERUSER=1 composer require \
         "gitzaai/cnsearch:^0.2" \
         "fof/redis:^2.1" \
         "ernestdefoe/wardrobe:^1.1" \
-        "ernestdefoe/warren:^1.0" \
         "ernestdefoe/skylight:^1.2" \
         "ernestdefoe/hearth:^1.1" \
+        "ramon/avocado:^2.2" \
+        "yannisme/melon:^0.1" \
+        "el-choco/kobalt:^0.1.0-beta.4" \
+        "chao2hang/flarum-xgplayer:dev-main" \
         --no-interaction \
         --no-progress \
         --prefer-dist \

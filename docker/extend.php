@@ -24,14 +24,10 @@ use s9e\TextFormatter\Configurator;
 $flarumExtenders = [
     (new Extend\ServiceProvider())->register(\FlarumXhs\XhsServiceProvider::class),
     (new Extend\Frontend('forum'))->css(__DIR__.'/post-extras.less'),
-    // 仅保留通用的媒体/附加信息 BBCode：视频（带封面）、右上角原文链接、底部标签、磁力链接。
-    // 图片使用 Flarum 自带 Markdown 语法 ![](url)，不定义任何平台专属卡片 BBCode。
+    // 通用附加 BBCode：来源链接、底部标签、点赞标记、磁力链接。
+    // 图片使用 Flarum 自带 Markdown；视频由 flarum-xgplayer 扩展的 [xgplayer] 提供。
     (new Extend\Formatter())
         ->configure(function (Configurator $configurator) {
-            $configurator->BBCodes->addCustom(
-                '[video poster={URL}]{URL2}[/video]',
-                '<video controls="" preload="metadata" playsinline="" src="{URL2}" poster="{URL}"/>'
-            );
             // [source] 把 URL 放在属性里、正文保持空内容：s9e XML 的文本内容为空，
             // 任何主题的列表/卡片摘要（取纯文本）都不会带出原文链接；仅详情页模板渲染“查看原文”按钮。
             $configurator->BBCodes->addCustom(

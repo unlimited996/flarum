@@ -399,7 +399,10 @@ def markdown_image(url: str) -> str:
 
 
 def video_markup(video_url: str, poster_url: str) -> str:
-    return f"[video poster={poster_url}]{video_url}[/video]"
+    # flarum-xgplayer 的 [xgplayer] 是自闭合写法，不能带闭合标签
+    if poster_url:
+        return f"[xgplayer url={video_url} poster={poster_url}]"
+    return f"[xgplayer url={video_url}]"
 
 
 def source_markup(url: str) -> str:
