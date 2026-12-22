@@ -112,24 +112,23 @@ class FlarumClient:
             raise RuntimeError("user login returned no token")
         return token
 
-    def create_user(self, username: str, email: str, password: str) -> dict[str, Any]:
+    def create_user(self, username: str, email: str, password: str, nickname: str | None = None) -> dict[str, Any]:
         token = self.get_admin_token()
+        attributes: dict[str, Any] = {
+            "username": username,
+            "email": email,
+            "password": password,
+            "isEmailConfirmed": True,
+        }
+        if nickname:
+            attributes["nickname"] = nickname
+        body = {"data": {"type": "users", "attributes": attributes}}
         try:
             _, payload = self.request(
                 "POST",
                 "/users",
                 token=token,
-                json_body={
-                    "data": {
-                        "type": "users",
-                        "attributes": {
-                            "username": username,
-                            "email": email,
-                            "password": password,
-                            "isEmailConfirmed": True,
-                        },
-                    }
-                },
+                json_body=body,
             )
         except FlarumError as exc:
             if exc.status == 401:
@@ -138,17 +137,7 @@ class FlarumClient:
                     "POST",
                     "/users",
                     token=token,
-                    json_body={
-                        "data": {
-                            "type": "users",
-                            "attributes": {
-                                "username": username,
-                                "email": email,
-                                "password": password,
-                                "isEmailConfirmed": True,
-                            },
-                        }
-                    },
+                    json_body=body,
                 )
             else:
                 raise
@@ -246,6 +235,19 @@ class FlarumClient:
             },
         )
 
+    def set_nickname(self, user_id: int | str, nickname: str) -> dict[str, Any]:
+        token = self.get_admin_token()
+        body = {"data": {"type": "users", "id": str(user_id), "attributes": {"nickname": nickname}}}
+        try:
+            _, payload = self.request("PATCH", f"/users/{user_id}", token=token, json_body=body)
+        except FlarumError as exc:
+            if exc.status == 401:
+                token = self.get_admin_token(force=True)
+                _, payload = self.request("PATCH", f"/users/{user_id}", token=token, json_body=body)
+            else:
+                raise
+        return (payload or {}).get("data") or {}
+
     def create_discussion(self, token: str, title: str, content: str, tag_ids: list[int]) -> dict[str, Any]:
         data: dict[str, Any] = {
             "type": "discussions",
@@ -315,6 +317,41 @@ def clean_tag(name: Any) -> str:
     s = bridge.clean_text(name).lstrip("#").strip()
     s = s.replace("[话题]#", "").strip()
     return s
+
+
+NICKNAME_MAX = 50
+NICKNAME_STRIP_RE = re.compile(r"[\[\]()<>]")
+
+
+def clean_nickname(name: Any) -> str:
+    s = NICKNAME_STRIP_RE.sub("", bridge.clean_text(name))
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > NICKNAME_MAX:
+        s = s[:NICKNAME_MAX].rstrip()
+    return s
+
+
+def apply_author_nickname(client: FlarumClient, state: dict[str, Any], rec: dict[str, Any], detail: dict[str, Any], state_path: Path) -> None:
+    if rec.get("nickname_set") or not rec.get("id"):
+        return
+    nickname = clean_nickname(detail.get("author"))
+    if not nickname:
+        return
+    try:
+        client.set_nickname(rec["id"], nickname)
+        rec["nickname"] = nickname
+        rec["nickname_set"] = True
+        save_state(state_path, state)
+        bridge.log(f"xhs-api: set nickname of {rec.get('username')} to {nickname}")
+    except FlarumError as exc:
+        if 400 <= exc.status < 500:
+            # 校验失败（重名/非法字符）重试也不会成功，记下原因后不再重复尝试
+            rec["nickname_set"] = True
+            rec["nickname_skipped"] = str(exc)[:200]
+            save_state(state_path, state)
+        bridge.log(f"xhs-api: set nickname failed for {rec.get('username')}: {exc}")
+    except Exception as exc:
+        bridge.log(f"xhs-api: set nickname failed for {rec.get('username')}: {exc}")
 
 
 def bbcode_text(value: Any) -> str:
@@ -534,6 +571,7 @@ def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str,
                 return None
         if not rec.get("avatar_url") and rec.get("id") and conf.get("upload_avatar", True) and detail.get("author_avatar"):
             upload_author_avatar(client, state, rec, detail, state_path)
+        apply_author_nickname(client, state, rec, detail, state_path)
         if exempt_gid and not rec.get("exempt_group_added") and rec.get("id"):
             try:
                 seed_groups = [int(x) for x in (conf.get("default_user_group_ids") or [3])]
@@ -550,8 +588,18 @@ def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str,
     username = prefix + digest
     email = f"{username}@import.local"
     password = "".join(random.SystemRandom().choice(string.ascii_letters + string.digits) for _ in range(24))
+    nickname = clean_nickname(detail.get("author"))
     try:
-        data = client.create_user(username, email, password)
+        nickname_applied = bool(nickname)
+        try:
+            data = client.create_user(username, email, password, nickname or None)
+        except FlarumError as exc:
+            if nickname and exc.status == 422:
+                bridge.log(f"xhs-api: nickname rejected for {key} ({nickname!r}): {exc}")
+                data = client.create_user(username, email, password)
+                nickname_applied = False
+            else:
+                raise
         uid = data.get("id")
         if not uid:
             bridge.log(f"xhs-api: create user returned no id for {key}")
@@ -563,6 +611,8 @@ def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str,
             "password": password,
             "token": "",
             "avatar_url": "",
+            "nickname": nickname if nickname_applied else "",
+            "nickname_set": nickname_applied,
             "source_name": bridge.clean_text(detail.get("author")),
         }
         if exempt_gid:
