@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -256,14 +256,14 @@ class FlarumClient:
                 raise
         return (payload or {}).get("data") or {}
 
-    def list_discussion_index(self, include_titles: bool = True) -> tuple[set[str], set[str]]:
+    def list_discussion_index(self, include_titles: bool = True, max_discussions: int = 5000) -> tuple[set[str], set[str]]:
         """Existing discussion titles and source URLs (from first post HTML)."""
         titles: set[str] = set()
         sources: set[str] = set()
         source_re = re.compile(r'<a[^>]*class="[^"]*\bpost-source\b[^"]*"[^>]*href="([^"]+)"')
         offset = 0
         limit = 50
-        while offset < 5000:
+        while offset < max_discussions:
             q = urllib.parse.urlencode([
                 ("page[limit]", limit),
                 ("page[offset]", offset),
@@ -1156,6 +1156,52 @@ def publish_discussion(
     return str(did)
 
 
+def next_day_str(day: str) -> str:
+    return (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def haijiao_earliest_day(library_base: str, api_path: str, timeout: float) -> str:
+    today = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+    try:
+        q = urllib.parse.urlencode({"page": 1, "size": 1})
+        payload = bridge.http_json(f"{library_base}/library/api/{api_path}?{q}", timeout)
+        total = int(payload.get("total") or 0)
+        if total <= 0:
+            return today
+        last_page = max(1, (total + 99) // 100)
+        q = urllib.parse.urlencode({"page": last_page, "size": 100})
+        payload = bridge.http_json(f"{library_base}/library/api/{api_path}?{q}", timeout)
+        dates = [str(it.get("published_at") or "")[:10] for it in (payload.get("items") or [])]
+        dates = [d for d in dates if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d)]
+        return min(dates) if dates else today
+    except Exception:
+        return today
+
+
+def fetch_haijiao_day(library_base: str, api_path: str, day: str, timeout: float) -> list[dict[str, Any]]:
+    end_day = next_day_str(day)
+    items: list[dict[str, Any]] = []
+    page = 1
+    size = 200
+    while True:
+        q = urllib.parse.urlencode({
+            "start_time": day,
+            "end_time": end_day,
+            "sort": "publish",
+            "page": page,
+            "size": size,
+        })
+        payload = bridge.http_json(f"{library_base}/library/api/{api_path}?{q}", timeout)
+        batch = payload.get("items") or []
+        items.extend(batch)
+        total = int(payload.get("total") or 0)
+        if len(batch) < size or len(items) >= total or not batch:
+            break
+        page += 1
+    items.reverse()
+    return items
+
+
 def sync_community_once(store: Any, cfg_key: str) -> None:
     conf_root, _ = store.snapshot()
     xcfg = conf_root.get(cfg_key) or {}
@@ -1194,31 +1240,85 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
     existing_titles: set[str] = set()
     existing_sources: set[str] = set()
     if skip_existing or skip_existing_sources:
+        index_limit = int(xcfg.get("existing_index_limit", 1000 if platform == "haijiao" else 5000))
         try:
-            existing_titles, existing_sources = client.list_discussion_index(include_titles=skip_existing)
+            existing_titles, existing_sources = client.list_discussion_index(
+                include_titles=skip_existing, max_discussions=max(50, index_limit)
+            )
         except Exception as exc:
             bridge.log(f"{prefix}: cannot load existing discussions, aborting this run: {exc}")
             return
+    for rec in (state.get("stories") or {}).values():
+        title = (rec or {}).get("title")
+        if title:
+            existing_titles.add(normalize_title(title))
     known_sources = set(existing_sources)
     known_sources.update(str(s) for s in (state.get("sources") or {}).keys() if s)
 
     list_items: list[dict[str, Any]] = []
-    page = 1
-    page_size = min(100, scan_limit)
-    while len(list_items) < scan_limit:
-        q = urllib.parse.urlencode({"page": page, "size": page_size})
-        payload = bridge.http_json(f"{library_base}/library/api/{api_path}?{q}", timeout)
-        batch = payload.get("items") or []
-        list_items.extend(batch)
-        total = int(payload.get("total") or 0)
-        if len(batch) < page_size or len(list_items) >= total or not batch:
-            break
-        page += 1
+    use_generic_fetch = True
+    hj_scan: dict[str, Any] | None = None
+    hj_day_active = False
+    hj_last_fetched_day = ""
+    if platform == "haijiao":
+        hj_scan = state.setdefault("scan", {})
+        hj_scan.setdefault("mode", "day")
+        if hj_scan.get("mode") == "day":
+            today_str = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+            day = str(hj_scan.get("day") or "")
+            if not day:
+                day = haijiao_earliest_day(library_base, api_path, timeout)
+                hj_scan["day"] = day
+                save_state(state_path, state)
+            start_day = day
+            candidates = 0
+            for _ in range(500):
+                if day > today_str:
+                    break
+                day_items = fetch_haijiao_day(library_base, api_path, day, timeout)
+                if day_items:
+                    for it in day_items:
+                        it["_scan_day"] = day
+                    list_items.extend(day_items)
+                    candidates += sum(1 for it in day_items if str(it.get("id")) not in state["stories"])
+                day = next_day_str(day)
+                if candidates >= max_items:
+                    break
+            hj_last_fetched_day = day
+            use_generic_fetch = False
+            if day > today_str and not list_items:
+                hj_scan["mode"] = "latest"
+                hj_scan.pop("day", None)
+                save_state(state_path, state)
+            else:
+                hj_day_active = True
+            bridge.log(
+                f"{prefix}: day prefetch {start_day}..{hj_last_fetched_day} items={len(list_items)} candidates={candidates}"
+            )
+        if hj_scan.get("mode") == "latest":
+            scan_limit = min(scan_limit, max(max_items, int(xcfg.get("latest_scan_limit", 200))))
 
-    list_items.reverse()
+    if use_generic_fetch:
+        page = 1
+        page_size = min(100, scan_limit)
+        while len(list_items) < scan_limit:
+            q = urllib.parse.urlencode({"page": page, "size": page_size})
+            payload = bridge.http_json(f"{library_base}/library/api/{api_path}?{q}", timeout)
+            batch = payload.get("items") or []
+            list_items.extend(batch)
+            total = int(payload.get("total") or 0)
+            if len(batch) < page_size or len(list_items) >= total or not batch:
+                break
+            page += 1
+        list_items.reverse()
+
     processed = 0
+    stopped_early = False
+    hj_resume_day = ""
     for item in list_items:
         if processed >= max_items:
+            stopped_early = True
+            hj_resume_day = str(item.get("_scan_day") or "")
             break
         try:
             sid = int(item.get("id"))
@@ -1250,6 +1350,12 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
         card_check, card_title, reason = build_community_card(platform, detail, xcfg, conf_root, "")
         if reason:
             bridge.log(f"{prefix}: item {sid} not ready ({reason})")
+            if hj_day_active:
+                state["stories"][str(sid)] = {
+                    "skipped": f"not-ready:{reason}",
+                    "at": datetime.now(timezone.utc).isoformat(),
+                }
+                save_state(state_path, state)
             continue
         author = ensure_author(client, state, detail, xcfg, state_path, exempt_gid, platform=platform)
         if not author:
@@ -1258,6 +1364,12 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
         card_content, card_title, reason = build_community_card(platform, detail, xcfg, conf_root, avatar_url)
         if reason or not card_title:
             bridge.log(f"{prefix}: item {sid} card build failed ({reason})")
+            if hj_day_active:
+                state["stories"][str(sid)] = {
+                    "skipped": f"not-ready:{reason or 'no-title'}",
+                    "at": datetime.now(timezone.utc).isoformat(),
+                }
+                save_state(state_path, state)
             continue
         card_title = card_title[:80]
         while len(card_title) < 3:
@@ -1288,6 +1400,13 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
                 time.sleep(delay)
         except Exception as exc:
             bridge.log(f"{prefix}: item {sid} publish failed: {exc}")
+
+    if hj_day_active and hj_scan is not None and hj_scan.get("mode") == "day":
+        resume_day = hj_resume_day if stopped_early else hj_last_fetched_day
+        if resume_day and hj_scan.get("day") != resume_day:
+            hj_scan["day"] = resume_day
+            save_state(state_path, state)
+            bridge.log(f"{prefix}: advanced day cursor to {resume_day}")
 
 
 def sync_once(store: Any, cfg_key: str = "xhs_api") -> None:
