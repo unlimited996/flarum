@@ -308,6 +308,20 @@ class FlarumClient:
             },
         )
 
+    def find_user_by_username(self, username: str) -> dict[str, Any] | None:
+        q = urllib.parse.urlencode({"filter[q]": username, "page[limit]": 20})
+        _, payload = self.admin_request("GET", f"/users?{q}")
+        for item in (payload or {}).get("data") or []:
+            attrs = (item or {}).get("attributes") or {}
+            if str(attrs.get("username") or "") == username:
+                return item
+        return None
+
+    def reset_user_password(self, user_id: int | str, password: str) -> dict[str, Any]:
+        body = {"data": {"type": "users", "id": str(user_id), "attributes": {"password": password}}}
+        _, payload = self.admin_request("PATCH", f"/users/{user_id}", json_body=body)
+        return (payload or {}).get("data") or {}
+
     def set_nickname(self, user_id: int | str, nickname: str) -> dict[str, Any]:
         body = {"data": {"type": "users", "id": str(user_id), "attributes": {"nickname": nickname}}}
         _, payload = self.admin_request("PATCH", f"/users/{user_id}", json_body=body)
@@ -851,7 +865,7 @@ def ensure_exempt_group(client: FlarumClient, state: dict[str, Any], xcfg: dict[
     return gid
 
 
-def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str, Any], conf: dict[str, Any], state_path: Path, exempt_gid: int | None, platform: str = "xhs", username_prefix: str | None = None) -> dict[str, Any] | None:
+def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str, Any], conf: dict[str, Any], state_path: Path, exempt_gid: int | None, platform: str = "xhs", username_prefix: str | None = None, library_base: str = "") -> dict[str, Any] | None:
     key = author_key(detail, platform)
     authors = state["authors"]
     rec = authors.get(key)
@@ -863,8 +877,8 @@ def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str,
             except Exception as exc:
                 bridge.log(f"xhs-api: login existing author {rec.get('username')} failed: {exc}")
                 return None
-        if not rec.get("avatar_url") and rec.get("id") and conf.get("upload_avatar", True) and detail.get("author_avatar"):
-            upload_author_avatar(client, state, rec, detail, state_path)
+        if not rec.get("avatar_url") and rec.get("id") and conf.get("upload_avatar", True) and avatar_source_urls(detail, platform, library_base):
+            upload_author_avatar(client, state, rec, detail, state_path, platform=platform, library_base=library_base)
         apply_author_nickname(client, state, rec, detail, state_path, platform)
         if exempt_gid and not rec.get("exempt_group_added") and rec.get("id"):
             try:
@@ -883,12 +897,22 @@ def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str,
     email = f"{username}@import.local"
     password = "".join(random.SystemRandom().choice(string.ascii_letters + string.digits) for _ in range(24))
     nickname = source_author_name(detail, platform)
+    adopted = False
     try:
         nickname_applied = bool(nickname)
         try:
             data = client.create_user(username, email, password, nickname or None)
         except FlarumError as exc:
-            if nickname and exc.status == 422:
+            existing = client.find_user_by_username(username) if exc.status == 422 else None
+            if existing and existing.get("id") is not None:
+                # 用户名/邮箱被占用：认领之前中途失败留下的 Flarum 账号（重置密码后继续）
+                uid_existing = existing.get("id")
+                client.reset_user_password(uid_existing, password)
+                data = existing
+                adopted = True
+                nickname_applied = False
+                bridge.log(f"xhs-api: adopting existing Flarum user {username} (id={uid_existing}) for {key}")
+            elif nickname and exc.status == 422:
                 bridge.log(f"xhs-api: nickname rejected for {key} ({nickname!r}): {exc}")
                 data = client.create_user(username, email, password)
                 nickname_applied = False
@@ -904,7 +928,7 @@ def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str,
             "email": email,
             "password": password,
             "token": "",
-            "avatar_url": "",
+            "avatar_url": str(((data.get("attributes") or {}).get("avatarUrl") or "")),
             "nickname": nickname if nickname_applied else "",
             "nickname_set": nickname_applied,
             "source_name": bridge.clean_text(detail.get("author")) or nickname,
@@ -914,27 +938,80 @@ def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str,
             client.add_user_to_groups(rec["id"], seed_groups + [exempt_gid])
             rec["exempt_group_added"] = True
         rec["token"] = client.login_user(username, password)
-        rec["avatar_url"] = str(((data.get("attributes") or {}).get("avatarUrl") or ""))
         authors[key] = rec
         save_state(state_path, state)
-        bridge.log(f"xhs-api: created user {username} (id={uid}) for {rec['source_name']}")
+        if adopted:
+            bridge.log(f"xhs-api: adopted existing user {username} (id={uid}) for {rec['source_name']}")
+        else:
+            bridge.log(f"xhs-api: created user {username} (id={uid}) for {rec['source_name']}")
     except Exception as exc:
         bridge.log(f"xhs-api: create user failed for {key}: {exc}")
         return None
 
-    if conf.get("upload_avatar", True) and detail.get("author_avatar"):
-        upload_author_avatar(client, state, rec, detail, state_path)
+    if adopted:
+        apply_author_nickname(client, state, rec, detail, state_path, platform)
+    if conf.get("upload_avatar", True) and avatar_source_urls(detail, platform, library_base):
+        upload_author_avatar(client, state, rec, detail, state_path, platform=platform, library_base=library_base)
     return rec
 
 
-def upload_author_avatar(client: FlarumClient, state: dict[str, Any], rec: dict[str, Any], detail: dict[str, Any], state_path: Path) -> None:
+def haijiao_avatar_keys(detail: dict[str, Any]) -> list[str]:
+    """Candidate S3 object keys for a haijiao author avatar (haijiao_user.avatar_url):
+    default -> default.jpg, preset -> preset_<raw>.png|jpg, custom -> <author_id>.png|jpg."""
+    raw = detail.get("raw_json") if isinstance(detail.get("raw_json"), dict) else {}
+    user = raw.get("user") if isinstance(raw.get("user"), dict) else {}
+    uid = str(user.get("id") or detail.get("author_id") or "").strip()
+    if not uid:
+        return []
+    avatar = str(user.get("avatar") or "").strip()
+    if avatar in ("", "-1"):
+        return ["haijiao/avatar/default.jpg"]
+    if avatar.isdigit():
+        return [f"haijiao/avatar/preset_{avatar}.png", f"haijiao/avatar/preset_{avatar}.jpg"]
+    if avatar.lower().split("?")[0].endswith((".jpg", ".jpeg")):
+        return [f"haijiao/avatar/{uid}.jpg", f"haijiao/avatar/{uid}.png"]
+    return [f"haijiao/avatar/{uid}.png", f"haijiao/avatar/{uid}.jpg"]
+
+
+def avatar_source_urls(detail: dict[str, Any], platform: str, library_base: str = "") -> list[str]:
+    src = str(detail.get("author_avatar") or "").strip()
+    if src:
+        return [src]
+    if platform == "haijiao":
+        base = str(library_base or "").rstrip("/")
+        if not base:
+            return []
+        return [f"{base}/library/api/s3-backup/object/{key}" for key in haijiao_avatar_keys(detail)]
+    return []
+
+
+def upload_author_avatar(client: FlarumClient, state: dict[str, Any], rec: dict[str, Any], detail: dict[str, Any], state_path: Path, platform: str = "xhs", library_base: str = "") -> None:
     if rec.get("avatar_url"):
         return
-    source_url = str(detail.get("author_avatar") or "").strip()
-    if not source_url:
+    urls = avatar_source_urls(detail, platform, library_base)
+    if not urls:
+        return
+    image = b""
+    mime = ""
+    last_exc: Exception | None = None
+    for url in urls:
+        try:
+            image, mime = download_bytes(url)
+            if image:
+                break
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code == 404:
+                continue
+            break
+        except Exception as exc:
+            last_exc = exc
+            break
+    if not image:
+        if last_exc is not None:
+            bridge.log(f"xhs-api: avatar download failed for {rec.get('username')}: {last_exc}")
         return
     try:
-        image, mime = download_bytes(source_url)
         ext = "webp" if "webp" in mime else ("png" if "png" in mime else "jpg")
         filename = f"avatar-{rec.get('id')}.{ext}"
         token = client.get_admin_token()
@@ -959,6 +1036,62 @@ def upload_author_avatar(client: FlarumClient, state: dict[str, Any], rec: dict[
             bridge.log(f"xhs-api: avatar upload returned no avatarUrl for {rec['username']}")
     except Exception as exc:
         bridge.log(f"xhs-api: avatar upload failed for {rec.get('username')}: {exc}")
+
+
+def find_haijiao_author_detail(library_base: str, name: str, author_id: str, timeout: float) -> dict[str, Any] | None:
+    """Locate one haijiao item of the author (by display name + author_id) to read the raw avatar id."""
+    name = str(name or "").strip()
+    if not name or not author_id:
+        return None
+    base = library_base.rstrip("/")
+    for page in range(1, 6):
+        q = urllib.parse.urlencode({"author": name, "page": page, "size": 200, "sort": "publish"})
+        payload = bridge.http_json(f"{base}/library/api/haijiao/items?{q}", timeout)
+        items = payload.get("items") or []
+        for it in items:
+            if str(it.get("author_id") or "") == str(author_id):
+                sid = it.get("id")
+                if sid is not None:
+                    return bridge.http_json(f"{base}/library/api/haijiao/items/{sid}", timeout)
+        if len(items) < 200:
+            break
+    return None
+
+
+def backfill_haijiao_avatars(client: FlarumClient, state: dict[str, Any], state_path: Path, xcfg: dict[str, Any], library_base: str, timeout: float, limit: int = 200) -> None:
+    """已导入但还没有头像的海角作者按轮次补传头像（每个用户只成功上传一次）。"""
+    if limit <= 0 or not xcfg.get("upload_avatar", True):
+        return
+    done = 0
+    for key, rec in list((state.get("authors") or {}).items()):
+        if done >= limit:
+            break
+        if not str(key).startswith("haijiao:author:"):
+            continue
+        if not isinstance(rec, dict) or rec.get("avatar_url") or not rec.get("id"):
+            continue
+        author_id = str(key).split(":", 2)[2]
+        name = str(rec.get("source_name") or "")
+        misses = int(rec.get("avatar_miss_count") or 0)
+        if misses >= 3:
+            continue
+        detail = None
+        try:
+            detail = find_haijiao_author_detail(library_base, name, author_id, timeout)
+        except Exception as exc:
+            bridge.log(f"xhs-api: avatar backfill lookup failed for {rec.get('username')}: {exc}")
+        if not detail:
+            rec["avatar_miss_count"] = misses + 1
+            save_state(state_path, state)
+            continue
+        upload_author_avatar(client, state, rec, detail, state_path, platform="haijiao", library_base=library_base)
+        if rec.get("avatar_url"):
+            done += 1
+        else:
+            rec["avatar_miss_count"] = misses + 1
+            save_state(state_path, state)
+    if done:
+        bridge.log(f"haijiao-api: backfilled {done} author avatars")
 
 
 def format_pub_time(raw: Any, ts: Any = None) -> str:
@@ -1344,7 +1477,7 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
                 }
                 save_state(state_path, state)
             continue
-        author = ensure_author(client, state, detail, xcfg, state_path, exempt_gid, platform=platform)
+        author = ensure_author(client, state, detail, xcfg, state_path, exempt_gid, platform=platform, library_base=library_base)
         if not author:
             hj_unresolved_day = hj_unresolved_day or str(item.get("_scan_day") or "")
             continue
@@ -1400,6 +1533,15 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
             hj_scan["day"] = resume_day
             save_state(state_path, state)
             bridge.log(f"{prefix}: advanced day cursor to {resume_day}")
+
+    if platform == "haijiao" and xcfg.get("upload_avatar", True):
+        try:
+            backfill_haijiao_avatars(
+                client, state, state_path, xcfg, library_base, timeout,
+                limit=int(xcfg.get("avatar_backfill_limit", 200)),
+            )
+        except Exception as exc:
+            bridge.log(f"{prefix}: avatar backfill failed: {exc}")
 
 
 def sync_once(store: Any, cfg_key: str = "xhs_api") -> None:
