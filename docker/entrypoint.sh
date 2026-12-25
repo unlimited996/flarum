@@ -102,13 +102,24 @@ wait_for_redis() {
     return 0
 }
 
+QUEUE_WORKER_LOG="$APP_DIR/storage/logs/queue-worker.log"
+
 start_queue_worker() {
     [ -n "$REDIS_HOST" ] || return 0
-    log "启动 Redis 队列 worker..."
+    log "启动 Redis 队列 worker（日志：storage/logs/queue-worker.log）..."
+    touch "$QUEUE_WORKER_LOG" 2>/dev/null || true
+    chown www-data:www-data "$QUEUE_WORKER_LOG" 2>/dev/null || true
     (
+        # 守护循环不能继承父脚本的 set -e：worker 任何非零退出都必须继续重启
+        set +e
         while true; do
-            run_php php flarum queue:work --sleep=1 --tries=3 --timeout=90
-            log "队列 worker 已退出，2 秒后重启..."
+            run_php php flarum queue:work --sleep=1 --tries=3 --timeout=90 --max-time=3600 --memory=512 >>"$QUEUE_WORKER_LOG" 2>&1
+            code=$?
+            printf '[%s] [queue-worker] queue:work exited with code %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$code" >>"$QUEUE_WORKER_LOG"
+            if [ -f "$QUEUE_WORKER_LOG" ] && [ "$(stat -c%s "$QUEUE_WORKER_LOG" 2>/dev/null || echo 0)" -gt 10485760 ]; then
+                mv "$QUEUE_WORKER_LOG" "${QUEUE_WORKER_LOG}.1"
+                touch "$QUEUE_WORKER_LOG"
+            fi
             sleep 2
         done
     ) &
