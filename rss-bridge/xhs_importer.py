@@ -41,6 +41,14 @@ class FlarumError(Exception):
         self.body = body
 
 
+def is_token_error(exc: FlarumError) -> bool:
+    """Flarum only bypasses CSRF for a *valid* access token: an expired session
+    token gets HTTP 400 csrf_token_mismatch (not 401) on POST/PATCH."""
+    if exc.status in (401, 403):
+        return True
+    return exc.status == 400 and "csrf_token_mismatch" in (exc.body or "")
+
+
 class FlarumClient:
     def __init__(self, conf: dict[str, Any]):
         self.api_base = str(conf.get("flarum_api_base") or "http://flarum/api").rstrip("/")
@@ -85,6 +93,17 @@ class FlarumClient:
         except Exception:
             return status, data.decode("utf-8", "replace")
 
+    def admin_request(self, method: str, path: str, **kwargs: Any) -> tuple[int, Any]:
+        """Admin request that re-logs in once when the cached admin token is rejected."""
+        token = self.get_admin_token()
+        try:
+            return self.request(method, path, token=token, **kwargs)
+        except FlarumError as exc:
+            if not is_token_error(exc):
+                raise
+            token = self.get_admin_token(force=True)
+            return self.request(method, path, token=token, **kwargs)
+
     def get_admin_token(self, force: bool = False) -> str:
         with self._token_lock:
             if self.admin_token and not force:
@@ -114,7 +133,6 @@ class FlarumClient:
         return token
 
     def create_user(self, username: str, email: str, password: str, nickname: str | None = None) -> dict[str, Any]:
-        token = self.get_admin_token()
         attributes: dict[str, Any] = {
             "username": username,
             "email": email,
@@ -124,24 +142,7 @@ class FlarumClient:
         if nickname:
             attributes["nickname"] = nickname
         body = {"data": {"type": "users", "attributes": attributes}}
-        try:
-            _, payload = self.request(
-                "POST",
-                "/users",
-                token=token,
-                json_body=body,
-            )
-        except FlarumError as exc:
-            if exc.status == 401:
-                token = self.get_admin_token(force=True)
-                _, payload = self.request(
-                    "POST",
-                    "/users",
-                    token=token,
-                    json_body=body,
-                )
-            else:
-                raise
+        _, payload = self.admin_request("POST", "/users", json_body=body)
         return (payload or {}).get("data") or {}
 
     def upload_avatar(self, user_id: int | str, image: bytes, filename: str, mime: str, token: str) -> dict[str, Any]:
@@ -172,11 +173,10 @@ class FlarumClient:
         _, payload = self.request("GET", "/groups", token=token)
         return (payload or {}).get("data") or []
 
-    def create_group(self, token: str, name: str) -> dict[str, Any]:
-        _, payload = self.request(
+    def create_group(self, name: str) -> dict[str, Any]:
+        _, payload = self.admin_request(
             "POST",
             "/groups",
-            token=token,
             json_body={
                 "data": {
                     "type": "groups",
@@ -192,16 +192,15 @@ class FlarumClient:
         )
         return (payload or {}).get("data") or {}
 
-    def set_permission(self, token: str, permission: str, group_ids: list[int]) -> None:
-        self.request(
+    def set_permission(self, permission: str, group_ids: list[int]) -> None:
+        self.admin_request(
             "POST",
             "/permission",
-            token=token,
             json_body={"permission": permission, "groupIds": [int(g) for g in group_ids]},
         )
 
-    def set_settings(self, token: str, values: dict[str, Any]) -> None:
-        self.request("POST", "/settings", token=token, json_body=values)
+    def set_settings(self, values: dict[str, Any]) -> None:
+        self.admin_request("POST", "/settings", json_body=values)
 
     def list_tag_ids(self) -> list[int]:
         _, payload = self.request("GET", "/tags")
@@ -231,7 +230,7 @@ class FlarumClient:
             })
         return tags
 
-    def create_tag(self, token: str, name: str, slug: str, parent_id: int | str | None = None) -> dict[str, Any]:
+    def create_tag(self, name: str, slug: str, parent_id: int | str | None = None) -> dict[str, Any]:
         data: dict[str, Any] = {
             "type": "tags",
             "attributes": {
@@ -245,15 +244,7 @@ class FlarumClient:
             data["relationships"] = {
                 "parent": {"data": {"type": "tags", "id": str(parent_id)}}
             }
-        body = {"data": data}
-        try:
-            _, payload = self.request("POST", "/tags", token=token, json_body=body)
-        except FlarumError as exc:
-            if exc.status == 401:
-                token = self.get_admin_token(force=True)
-                _, payload = self.request("POST", "/tags", token=token, json_body=body)
-            else:
-                raise
+        _, payload = self.admin_request("POST", "/tags", json_body={"data": data})
         return (payload or {}).get("data") or {}
 
     def list_discussion_index(self, include_titles: bool = True, max_discussions: int = 5000) -> tuple[set[str], set[str]]:
@@ -295,18 +286,17 @@ class FlarumClient:
             offset += limit
         return titles, sources
 
-    def add_user_to_groups(self, token: str, user_id: int | str, group_ids: list[int]) -> None:
+    def add_user_to_groups(self, user_id: int | str, group_ids: list[int]) -> None:
         q = urllib.parse.urlencode([("include", "groups")])
-        _, payload = self.request("GET", f"/users/{user_id}?{q}", token=token)
+        _, payload = self.admin_request("GET", f"/users/{user_id}?{q}")
         data = (payload or {}).get("data") or {}
         rel = ((data.get("relationships") or {}).get("groups") or {}).get("data") or []
         current = {str(g.get("id")) for g in rel if isinstance(g, dict)}
         for gid in group_ids:
             current.add(str(gid))
-        self.request(
+        self.admin_request(
             "PATCH",
             f"/users/{user_id}",
-            token=token,
             json_body={
                 "data": {
                     "type": "users",
@@ -319,29 +309,13 @@ class FlarumClient:
         )
 
     def set_nickname(self, user_id: int | str, nickname: str) -> dict[str, Any]:
-        token = self.get_admin_token()
         body = {"data": {"type": "users", "id": str(user_id), "attributes": {"nickname": nickname}}}
-        try:
-            _, payload = self.request("PATCH", f"/users/{user_id}", token=token, json_body=body)
-        except FlarumError as exc:
-            if exc.status == 401:
-                token = self.get_admin_token(force=True)
-                _, payload = self.request("PATCH", f"/users/{user_id}", token=token, json_body=body)
-            else:
-                raise
+        _, payload = self.admin_request("PATCH", f"/users/{user_id}", json_body=body)
         return (payload or {}).get("data") or {}
 
     def backdate_discussion(self, discussion_id: int | str, created_at: str) -> None:
-        token = self.get_admin_token()
         body = {"discussionId": int(discussion_id), "createdAt": created_at}
-        try:
-            self.request("POST", "/xhs/backdate", token=token, json_body=body)
-        except FlarumError as exc:
-            if exc.status == 401:
-                token = self.get_admin_token(force=True)
-                self.request("POST", "/xhs/backdate", token=token, json_body=body)
-            else:
-                raise
+        self.admin_request("POST", "/xhs/backdate", json_body=body)
 
     def create_discussion(self, token: str, title: str, content: str, tag_ids: list[int]) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -507,8 +481,7 @@ class FlarumTagSync:
                 if tag.get("name") == configured_name and not tag.get("parent_id"):
                     self.category_id = str(tag["id"])
                     return self.category_id
-            token = self.client.get_admin_token()
-            created = self.client.create_tag(token, configured_name, self._unique_slug(configured_name), None)
+            created = self.client.create_tag(configured_name, self._unique_slug(configured_name), None)
             cid = str(created.get("id") or "")
             if not cid:
                 raise RuntimeError(f"create tag {configured_name!r} returned no id")
@@ -538,8 +511,7 @@ class FlarumTagSync:
             if tag.get("name") == name and str(tag.get("parent_id") or "") == str(parent_id):
                 return str(tag["id"])
         try:
-            token = self.client.get_admin_token()
-            created = self.client.create_tag(token, name, self._unique_slug(name), parent_id)
+            created = self.client.create_tag(name, self._unique_slug(name), parent_id)
             cid = str(created.get("id") or "")
             if not cid:
                 raise RuntimeError("create tag returned no id")
@@ -584,8 +556,9 @@ def apply_author_nickname(client: FlarumClient, state: dict[str, Any], rec: dict
         save_state(state_path, state)
         bridge.log(f"xhs-api: set nickname of {rec.get('username')} to {nickname}")
     except FlarumError as exc:
-        if 400 <= exc.status < 500:
-            # 校验失败（重名/非法字符）重试也不会成功，记下原因后不再重复尝试
+        if not is_token_error(exc) and 400 <= exc.status < 500:
+            # 校验失败（重名/非法字符）重试也不会成功，记下原因后不再重复尝试；
+            # 认证失效不算昵称本身的问题，保留 nickname_set 下轮重试
             rec["nickname_set"] = True
             rec["nickname_skipped"] = str(exc)[:200]
             save_state(state_path, state)
@@ -856,7 +829,7 @@ def ensure_exempt_group(client: FlarumClient, state: dict[str, Any], xcfg: dict[
                 gid = None
             break
     if gid is None:
-        created = client.create_group(token, name)
+        created = client.create_group(name)
         try:
             gid = int(created.get("id"))
         except Exception:
@@ -866,10 +839,10 @@ def ensure_exempt_group(client: FlarumClient, state: dict[str, Any], xcfg: dict[
         bridge.log(f"xhs-api: created exempt group {name} (id={gid})")
     existing_ids = [int(x) for x in (xcfg.get("exempt_existing_group_ids") or [4])]
     hide_groups = sorted(set(existing_ids + [gid]))
-    client.set_permission(token, "discussion.hide", hide_groups)
+    client.set_permission("discussion.hide", hide_groups)
     try:
         exempt_setting_ids = sorted(set(int(x) for x in (xcfg.get("moderation_exempt_existing_group_ids") or [1]) + [gid]))
-        client.set_settings(token, {"moderationai.exempt_groups": json.dumps(exempt_setting_ids)})
+        client.set_settings({"moderationai.exempt_groups": json.dumps(exempt_setting_ids)})
     except Exception as exc:
         bridge.log(f"xhs-api: set moderationai.exempt_groups failed: {exc}")
     if state.get("exempt_group_id") != gid:
@@ -896,7 +869,7 @@ def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str,
         if exempt_gid and not rec.get("exempt_group_added") and rec.get("id"):
             try:
                 seed_groups = [int(x) for x in (conf.get("default_user_group_ids") or [3])]
-                client.add_user_to_groups(client.get_admin_token(), rec["id"], seed_groups + [exempt_gid])
+                client.add_user_to_groups(rec["id"], seed_groups + [exempt_gid])
                 rec["exempt_group_added"] = True
                 save_state(state_path, state)
             except Exception as exc:
@@ -938,7 +911,7 @@ def ensure_author(client: FlarumClient, state: dict[str, Any], detail: dict[str,
         }
         if exempt_gid:
             seed_groups = [int(x) for x in (conf.get("default_user_group_ids") or [3])]
-            client.add_user_to_groups(client.get_admin_token(), rec["id"], seed_groups + [exempt_gid])
+            client.add_user_to_groups(rec["id"], seed_groups + [exempt_gid])
             rec["exempt_group_added"] = True
         rec["token"] = client.login_user(username, password)
         rec["avatar_url"] = str(((data.get("attributes") or {}).get("avatarUrl") or ""))
@@ -968,7 +941,7 @@ def upload_author_avatar(client: FlarumClient, state: dict[str, Any], rec: dict[
         try:
             data = client.upload_avatar(rec["id"], image, filename, mime, token)
         except FlarumError as exc:
-            if exc.status in (401, 403):
+            if is_token_error(exc):
                 token = client.login_user(rec["username"], rec["password"])
                 rec["token"] = token
                 data = client.upload_avatar(rec["id"], image, filename, mime, token)
@@ -1121,7 +1094,7 @@ def publish_discussion(
     try:
         data = client.create_discussion(token, title, content, tag_ids)
     except FlarumError as exc:
-        if exc.status == 401:
+        if is_token_error(exc):
             token = client.login_user(author["username"], author["password"])
             author["token"] = token
             data = client.create_discussion(token, title, content, tag_ids)
@@ -1262,6 +1235,16 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
     hj_last_fetched_day = ""
     if platform == "haijiao":
         hj_scan = state.setdefault("scan", {})
+        reset = xcfg.get("scan_reset")
+        if isinstance(reset, dict):
+            reset_token = str(reset.get("token") or "").strip()
+            reset_day = str(reset.get("from_day") or "").strip()
+            if reset_token and re.fullmatch(r"\d{4}-\d{2}-\d{2}", reset_day) and hj_scan.get("reset_token") != reset_token:
+                hj_scan["mode"] = "day"
+                hj_scan["day"] = reset_day
+                hj_scan["reset_token"] = reset_token
+                save_state(state_path, state)
+                bridge.log(f"{prefix}: scan cursor reset to {reset_day} by config (token={reset_token})")
         hj_scan.setdefault("mode", "day")
         if hj_scan.get("mode") == "day":
             today_str = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
@@ -1315,6 +1298,7 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
     processed = 0
     stopped_early = False
     hj_resume_day = ""
+    hj_unresolved_day = ""
     for item in list_items:
         if processed >= max_items:
             stopped_early = True
@@ -1330,8 +1314,11 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
             detail = bridge.http_json(f"{library_base}/library/api/{api_path}/{sid}", timeout)
         except Exception as exc:
             bridge.log(f"{prefix}: item {sid} detail failed: {exc}")
+            hj_unresolved_day = hj_unresolved_day or str(item.get("_scan_day") or "")
             continue
         if detail.get("is_deleted"):
+            state["stories"][str(sid)] = {"skipped": "deleted", "at": datetime.now(timezone.utc).isoformat()}
+            save_state(state_path, state)
             continue
         title_raw = normalize_title(str(detail.get("title") or ""))
         if skip_existing and title_raw and normalize_title(title_raw) in existing_titles:
@@ -1359,6 +1346,7 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
             continue
         author = ensure_author(client, state, detail, xcfg, state_path, exempt_gid, platform=platform)
         if not author:
+            hj_unresolved_day = hj_unresolved_day or str(item.get("_scan_day") or "")
             continue
         avatar_url = str(author.get("avatar_url") or "")
         card_content, card_title, reason = build_community_card(platform, detail, xcfg, conf_root, avatar_url)
@@ -1381,6 +1369,7 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
             item_tag_ids = fallback_tag_ids
         if not item_tag_ids:
             bridge.log(f"{prefix}: item {sid} has no Flarum tag")
+            hj_unresolved_day = hj_unresolved_day or str(item.get("_scan_day") or "")
             continue
         created_iso = source_publish_iso(detail, platform)
         try:
@@ -1392,6 +1381,7 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
                 existing_sources=existing_sources if skip_existing_sources else None,
             )
             if not did:
+                hj_unresolved_day = hj_unresolved_day or str(item.get("_scan_day") or "")
                 continue
             if source_url:
                 known_sources.add(source_url)
@@ -1400,9 +1390,12 @@ def sync_community_once(store: Any, cfg_key: str) -> None:
                 time.sleep(delay)
         except Exception as exc:
             bridge.log(f"{prefix}: item {sid} publish failed: {exc}")
+            hj_unresolved_day = hj_unresolved_day or str(item.get("_scan_day") or "")
 
     if hj_day_active and hj_scan is not None and hj_scan.get("mode") == "day":
-        resume_day = hj_resume_day if stopped_early else hj_last_fetched_day
+        # 游标不能越过尚未写入 state 的条目（发布失败等），否则这些条目会被永久跳过
+        resume_candidates = [d for d in ((hj_resume_day if stopped_early else ""), hj_unresolved_day) if d]
+        resume_day = min(resume_candidates) if resume_candidates else hj_last_fetched_day
         if resume_day and hj_scan.get("day") != resume_day:
             hj_scan["day"] = resume_day
             save_state(state_path, state)
