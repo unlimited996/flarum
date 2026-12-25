@@ -88,6 +88,15 @@ COPY --from=vendor --chown=www-data:www-data /var/www/html/vendor ./vendor
 COPY --from=vendor --chown=www-data:www-data /var/www/html/composer.json ./composer.json
 COPY --from=vendor --chown=www-data:www-data /var/www/html/composer.lock ./composer.lock
 
+# cnsearch 调用 Meilisearch SDK 的 waitForTask 未传 timeout，SDK 默认仅 5 秒；
+# 含 CJK ngram 的文档建索引可能超过 5 秒（全量重建首批即超时失败、大帖同步失败），
+# 这里把等待上限提到 30 分钟。
+RUN sed -i \
+        -e 's/\$task->wait(30000, 100);/\$task->wait(1800000, 1000);/' \
+        -e 's/\$this->client()->waitForTask((int) \$taskUid);/\$this->client()->waitForTask((int) \$taskUid, 1800000, 1000);/' \
+        /var/www/html/vendor/gitzaai/cnsearch/src/Search/DiscussionIndexer.php \
+    && grep -q 'waitForTask((int) \$taskUid, 1800000, 1000)' /var/www/html/vendor/gitzaai/cnsearch/src/Search/DiscussionIndexer.php
+
 COPY docker/php.ini /usr/local/etc/php/conf.d/zz-flarum.ini
 COPY docker/apache-vhost.conf /etc/apache2/sites-available/000-default.conf
 COPY docker/entrypoint.sh /usr/local/bin/flarum-entrypoint
