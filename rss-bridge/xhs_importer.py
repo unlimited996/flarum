@@ -811,15 +811,15 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
             bridge.log(f"xhs-api: state save failed: {exc}")
 
 
-def download_bytes(url: str, timeout: float = 20.0, max_bytes: int = 8 * 1024 * 1024) -> tuple[bytes, str]:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
-            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-            "Referer": "https://www.xiaohongshu.com/",
-        },
-    )
+def download_bytes(url: str, timeout: float = 20.0, max_bytes: int = 8 * 1024 * 1024, extra_headers: dict[str, str] | None = None) -> tuple[bytes, str]:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Referer": "https://www.xiaohongshu.com/",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = resp.read(max_bytes + 1)
         if len(data) > max_bytes:
@@ -985,6 +985,18 @@ def avatar_source_urls(detail: dict[str, Any], platform: str, library_base: str 
     return []
 
 
+def library_presign_headers(url: str) -> dict[str, str]:
+    """库服务 /library/api/s3-backup/object/ 会按请求 Host 选择预签名 S3 端点。
+
+    bridge 通过容器名（无点）访问库服务时会被判为“浏览器不可达”而签发公网 S3 地址，
+    随后带小红书 Referer 跟随重定向又被防盗链 403；透传私网 X-Forwarded-Host 让库服务
+    改用内网 S3 endpoint（http://<nas>:3900）重定向。"""
+    path = urllib.parse.urlsplit(url).path
+    if path.startswith("/library/api/s3-backup/object/"):
+        return {"X-Forwarded-Host": "127.0.0.1"}
+    return {}
+
+
 def upload_author_avatar(client: FlarumClient, state: dict[str, Any], rec: dict[str, Any], detail: dict[str, Any], state_path: Path, platform: str = "xhs", library_base: str = "") -> None:
     if rec.get("avatar_url"):
         return
@@ -996,7 +1008,7 @@ def upload_author_avatar(client: FlarumClient, state: dict[str, Any], rec: dict[
     last_exc: Exception | None = None
     for url in urls:
         try:
-            image, mime = download_bytes(url)
+            image, mime = download_bytes(url, extra_headers=library_presign_headers(url))
             if image:
                 break
         except urllib.error.HTTPError as exc:
@@ -1062,6 +1074,14 @@ def backfill_haijiao_avatars(client: FlarumClient, state: dict[str, Any], state_
     """已导入但还没有头像的海角作者按轮次补传头像（每个用户只成功上传一次）。"""
     if limit <= 0 or not xcfg.get("upload_avatar", True):
         return
+    reset_token = str(xcfg.get("avatar_reset_token") or "").strip()
+    if reset_token and state.get("avatar_reset_token") != reset_token:
+        for rec in (state.get("authors") or {}).values():
+            if isinstance(rec, dict):
+                rec.pop("avatar_miss_count", None)
+        state["avatar_reset_token"] = reset_token
+        save_state(state_path, state)
+        bridge.log(f"haijiao-api: cleared avatar miss counters (token={reset_token})")
     done = 0
     for key, rec in list((state.get("authors") or {}).items()):
         if done >= limit:
