@@ -97,6 +97,15 @@ RUN sed -i \
         /var/www/html/vendor/gitzaai/cnsearch/src/Search/DiscussionIndexer.php \
     && grep -q 'waitForTask((int) \$taskUid, 1800000, 1000)' /var/www/html/vendor/gitzaai/cnsearch/src/Search/DiscussionIndexer.php
 
+# Flarum 核心把帖子/首帖正文上限硬编码为 63000 字符（保守值，防 MySQL TEXT 64KB）；
+# 本站为 PostgreSQL text 无长度限制（已有 >63k 字符的帖子），海角长帖需要全文发送，
+# 这里放宽到 200000（库内现有最长正文 117038 字）。
+RUN sed -i 's/->maxLength(63000)/->maxLength(200000)/' \
+        /var/www/html/vendor/flarum/core/src/Api/Resource/PostResource.php \
+        /var/www/html/vendor/flarum/core/src/Api/Resource/DiscussionResource.php \
+    && grep -q 'maxLength(200000)' /var/www/html/vendor/flarum/core/src/Api/Resource/PostResource.php \
+    && grep -q 'maxLength(200000)' /var/www/html/vendor/flarum/core/src/Api/Resource/DiscussionResource.php
+
 COPY docker/php.ini /usr/local/etc/php/conf.d/zz-flarum.ini
 COPY docker/apache-vhost.conf /etc/apache2/sites-available/000-default.conf
 COPY docker/entrypoint.sh /usr/local/bin/flarum-entrypoint
