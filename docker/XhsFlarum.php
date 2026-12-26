@@ -11,9 +11,12 @@ use Flarum\Http\RequestUtil;
 use Flarum\Http\SlugDriverInterface;
 use Flarum\Post\Post;
 use Flarum\User\User;
+use Illuminate\Contracts\Cache\Repository as CacheRepository;
+use Laminas\Diactoros\Response;
 use Laminas\Diactoros\Response\EmptyResponse;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
+use Psr\Http\Server\MiddlewareInterface;
 use Psr\Http\Server\RequestHandlerInterface;
 
 class IdOnlyDiscussionSlugDriver implements SlugDriverInterface
@@ -70,6 +73,51 @@ class BackdateDiscussionController implements RequestHandlerInterface
         }
 
         return new EmptyResponse(204);
+    }
+}
+
+class ApiTagsCacheMiddleware implements MiddlewareInterface
+{
+    private const TTL = 60;
+
+    public function __construct(
+        protected CacheRepository $cache
+    ) {
+    }
+
+    public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
+    {
+        if ($request->getMethod() !== 'GET' || $request->getUri()->getPath() !== '/api/tags') {
+            return $handler->handle($request);
+        }
+
+        $actor = $request->getAttribute('actor');
+        $who = ($actor && $actor->exists) ? 'u'.$actor->id : 'guest';
+        $key = 'flarumxhs:api:tags:'.md5($who.'|'.$request->getUri()->getQuery());
+        $cached = $this->cache->get($key);
+        if (is_array($cached) && isset($cached['body'])) {
+            return new Response($cached['body'], $cached['status'] ?? 200, [
+                'Content-Type' => $cached['content_type'] ?? 'application/vnd.api+json',
+                'Cache-Control' => 'private, max-age=30',
+                'X-Tags-Cache' => 'hit',
+            ]);
+        }
+
+        $response = $handler->handle($request);
+        $body = (string) $response->getBody();
+        if ($response->getStatusCode() === 200 && $body !== '') {
+            $contentType = $response->getHeaderLine('Content-Type') ?: 'application/vnd.api+json';
+            $this->cache->put($key, [
+                'body' => $body,
+                'status' => $response->getStatusCode(),
+                'content_type' => $contentType,
+            ], self::TTL);
+            $headers = $response->getHeaders();
+            $headers['Cache-Control'] = ['private, max-age=30'];
+            $headers['X-Tags-Cache'] = ['miss'];
+            return new Response($body, $response->getStatusCode(), $headers);
+        }
+        return $response;
     }
 }
 

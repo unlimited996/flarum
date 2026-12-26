@@ -59,6 +59,8 @@ $flarumExtenders = [
         }),
     (new Extend\Routes('api'))
         ->post('/xhs/backdate', 'xhs.backdate', \FlarumXhs\BackdateDiscussionController::class),
+    // /api/tags 响应体大（数百 KB）且计算成本高：按 actor 缓存 60s + 浏览器私有缓存 30s（gzip 由 Apache 处理）
+    (new Extend\Middleware('api'))->add(\FlarumXhs\ApiTagsCacheMiddleware::class),
 ];
 
 $flarumRedisEnv = static function (string $names, ?string $default = null): ?string {
